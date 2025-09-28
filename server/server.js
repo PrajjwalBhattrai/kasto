@@ -175,8 +175,8 @@ const { body, validationResult } = require('express-validator');
 // dataApi mount moved below after CSRF middleware so we can protect mutating routes
 
 // Simple file-based user store for demo purposes
-const USERS_FILE = './users.json';
 const DATA_DIR = path.resolve(__dirname, '..', 'data');
+const USERS_FILE = dataPath('users.json');
 function dataPath(filename) {
   return path.join(DATA_DIR, filename);
 }
@@ -203,9 +203,15 @@ function appendAudit(action, ids, user) {
 }
 function loadUsers() {
   try {
-    if (!fs.existsSync(USERS_FILE)) return [];
+    // Ensure data dir exists
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    // If file missing, create with []
+    if (!fs.existsSync(USERS_FILE)) {
+      fs.writeFileSync(USERS_FILE, '[]', 'utf8');
+      return [];
+    }
     const raw = fs.readFileSync(USERS_FILE, 'utf8') || '';
-    if (!raw || !raw.trim()) return [];
+    if (!raw.trim()) return [];
     try {
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? parsed : [];
@@ -219,11 +225,16 @@ function loadUsers() {
   }
 }
 function saveUsers(users) {
-  fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2));
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(USERS_FILE, JSON.stringify(Array.isArray(users) ? users : [], null, 2), 'utf8');
+  } catch (e) {
+    console.warn('saveUsers: failed to write users file', e?.message || e);
+  }
 }
 
 // Signup endpoint
-app.post('/api/signup', (req, res) => {
+app.post('/api/signup', (req, res, next) => {
   const { name, email, password, phone } = req.body;
   // Basic server-side validation
   if (!name || typeof name !== 'string' || name.length < 2) return res.status(400).json({ error: 'Invalid name' });
@@ -231,7 +242,8 @@ app.post('/api/signup', (req, res) => {
   if (!email || !emailRe.test(String(email).toLowerCase())) return res.status(400).json({ error: 'Invalid email' });
   if (!password || String(password).length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
   if (!phone || String(phone).length < 6) return res.status(400).json({ error: 'Invalid phone' });
-  const users = loadUsers();
+  let users;
+  try { users = loadUsers(); } catch (e) { users = []; }
   if (users.find(u => u.email === email)) {
     return res.status(409).json({ error: 'Email already registered' });
   }
@@ -294,10 +306,11 @@ app.post('/api/signup', (req, res) => {
 });
 
 // Login endpoint (issues access + refresh tokens)
-app.post('/api/login', (req, res) => {
+app.post('/api/login', (req, res, next) => {
   const { email, password } = req.body;
   if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
-  const users = loadUsers();
+  let users;
+  try { users = loadUsers(); } catch (e) { users = []; }
   const user = users.find(u => String(u.email).toLowerCase() === String(email).toLowerCase());
   if (!user) return res.status(401).json({ error: 'Invalid credentials' });
 
@@ -433,7 +446,7 @@ app.get('/api/me', (req, res) => {
 
 // --- Simple user management endpoints (for admin management UI) ---
 // Get all users
-app.get('/api/users', requireAdminAuth, (req, res) => {
+app.get('/api/users', requireAdminAuth, (req, res, next) => {
   try {
     const users = loadUsers();
     // do not return passwords but include isAdmin so UI can render and manage roles
@@ -445,13 +458,14 @@ app.get('/api/users', requireAdminAuth, (req, res) => {
 });
 
 // Update a user (e.g., toggle isAdmin) — only admins can perform this
-app.put('/api/users/:id', requireAdminAuth, (req, res) => {
+app.put('/api/users/:id', requireAdminAuth, (req, res, next) => {
   try {
     const id = String(req.params.id || '');
     const payload = req.body || {};
     // protect environment admin account
     if (id === 'env-admin') return res.status(403).json({ error: 'cannot modify env-admin' });
-    const users = loadUsers();
+  let users;
+  try { users = loadUsers(); } catch (e) { users = []; }
     const idx = users.findIndex(u => String(u.id) === id);
     if (idx === -1) return res.status(404).json({ error: 'not found' });
     const user = users[idx];
@@ -477,7 +491,8 @@ app.put('/api/users/:id', requireAdminAuth, (req, res) => {
 // entries then creation requires admin auth (requireAdminAuth). This allows initial setup on fresh installs.
 app.post('/api/users', async (req, res, next) => {
   try {
-    const users = loadUsers();
+  let users;
+  try { users = loadUsers(); } catch (e) { users = []; }
     const hasAnyAdmin = Array.isArray(users) && users.some(u => !!u.isAdmin);
     if (hasAnyAdmin) {
       // If there are existing admins, enforce admin auth
@@ -509,18 +524,19 @@ app.post('/api/users', async (req, res, next) => {
 });
 
 // Delete a user by id
-app.delete('/api/users/:id', requireAdminAuth, (req, res) => {
+app.delete('/api/users/:id', requireAdminAuth, (req, res, next) => {
   try {
     const id = req.params.id;
     // protect environment admin and superadmins from deletion
     if (String(id) === 'env-admin') return res.status(403).json({ error: 'cannot delete env-admin' });
-    let users = loadUsers();
+  let users;
+  try { users = loadUsers(); } catch (e) { users = []; }
     const before = users.length;
     const target = users.find(u => String(u.id) === String(id));
     if (target && (target.role === 'superadmin' || target.isEnvAdmin)) return res.status(403).json({ error: 'cannot delete superadmin or protected account' });
     users = users.filter(u => String(u.id) !== String(id));
     if (users.length === before) return res.status(404).json({ error: 'not found' });
-    saveUsers(users);
+  saveUsers(users);
     appendAudit('delete_user', [id], req.ip || req.headers['x-forwarded-for'] || 'server');
     res.json({ success: true });
   } catch (err) {
@@ -580,10 +596,11 @@ const getUserFromToken = (mongoAuth && mongoAuth.getUserFromToken) ? mongoAuth.g
 };
 
 // Admin login that authenticates against users.json where users can have isAdmin=true
-app.post('/api/admin/login', (req, res) => {
+app.post('/api/admin/login', (req, res, next) => {
   const { email, password } = req.body || {};
   if (!email || !password) return res.status(400).json({ error: 'email and password required' });
-  const users = loadUsers();
+  let users;
+  try { users = loadUsers(); } catch (e) { users = []; }
   const user = users.find(u => String(u.email).toLowerCase() === String(email).toLowerCase());
   // If user exists in file, check password and isAdmin flag
   if (user) {
@@ -908,6 +925,14 @@ app.post('/api/order', (req, res) => {
 
   appendAudit('create_order', [order.id], req.ip || req.headers['x-forwarded-for'] || 'server');
   res.json({ success: true, orderId: order.id });
+});
+
+// Global JSON error handler: ensure any uncaught errors return JSON (not HTML)
+app.use((err, req, res, next) => {
+  console.error(err && err.stack ? err.stack : err);
+  // respect existing status if set by previous handlers
+  const status = err && err.status ? err.status : 500;
+  res.status(status).json({ error: 'Internal Server Error', details: err && err.message ? err.message : String(err) });
 });
 
 const LISTEN_PORT = Number(process.env.PORT) || 3001;
