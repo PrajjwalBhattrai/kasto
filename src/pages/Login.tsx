@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import API_BASE from '../utils/apiBase';
 import { csrfFetch } from '../utils/api';
 import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
@@ -45,15 +46,31 @@ const LoginPage = () => {
     }
 
     setLoading(true);
-    const API_BASE = (import.meta as any).env?.VITE_API_BASE || (window.location.hostname === 'localhost' ? 'http://localhost:3001' : '');
-
     const fetchCsrfToken = async () => {
       try {
-        const tRes = await fetch(`${API_BASE}/api/csrf-token`, { credentials: 'include' });
-        const ct = tRes.headers.get('content-type') || '';
-        if (ct.includes('application/json')) {
-          const tjson = await tRes.json();
-          return tjson?.csrfToken;
+        // Try explicit API base first (useful for local dev or when VITE_API_BASE set)
+        const targetUrls = [] as string[];
+        if (API_BASE && API_BASE.length) targetUrls.push(`${API_BASE}/api/csrf-token`);
+        // always try relative path as fallback (Netlify proxy)
+        targetUrls.push(`/api/csrf-token`);
+
+        for (const url of targetUrls) {
+          try {
+            const tRes = await fetch(url, { credentials: 'include' });
+            const ct = (tRes.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('application/json')) {
+              const tjson = await tRes.json();
+              return tjson?.csrfToken;
+            }
+            // if HTML returned, capture snippet for debugging and continue to next fallback
+            const txt = await tRes.text();
+            const snippet = txt ? txt.slice(0, 400).replace(/\s+/g, ' ') : '';
+            console.warn(`CSRF fetch to ${url} returned non-JSON (${tRes.status}). Snippet: ${snippet}`);
+            continue;
+          } catch (e) {
+            console.warn('Failed to fetch CSRF token from', url, e);
+            continue;
+          }
         }
         return null;
       } catch (e) {

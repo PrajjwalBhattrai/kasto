@@ -78,9 +78,9 @@ export function scheduleLogoutAt(token: string | null) {
       // try to refresh before forcing logout
       (async () => {
         try {
-          const API_BASE = (import.meta as any).env?.VITE_API_BASE || (window.location.hostname === 'localhost' ? 'http://localhost:3001' : '');
           // use csrfFetch so cookies and X-CSRF-Token are sent when server requires them
           // defer import to avoid cycles
+          const API_BASE = (import.meta as any).env?.VITE_API_BASE || '';
           const { csrfFetch } = await import('../utils/api');
           const r = await csrfFetch(`${API_BASE}/api/refresh`, { method: 'POST' });
           if (r.ok) {
@@ -104,7 +104,7 @@ export async function ensureValidToken() {
     if (!t) return null;
     if (!isTokenExpired(t)) return t;
     // try refresh
-  const API_BASE = (import.meta as any).env?.VITE_API_BASE || (window.location.hostname === 'localhost' ? 'http://localhost:3001' : '');
+  const API_BASE = (import.meta as any).env?.VITE_API_BASE || '';
   const { csrfFetch } = await import('../utils/api');
   const r = await csrfFetch(`${API_BASE}/api/refresh`, { method: 'POST' });
     if (!r.ok) return null;

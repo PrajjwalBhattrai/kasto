@@ -32,8 +32,13 @@ try {
 
 // Basic security middleware
 app.use(helmet());
-app.use(express.json());
+// If running behind a proxy (Render, Heroku, etc) we need to trust the first proxy
+// so req.ip and secure detection work correctly. Do this before rate limiting.
+app.set('trust proxy', 1);
+
+// Parse cookies first (csurf needs cookies), then parse JSON bodies so req.body is available
 app.use(cookieParser());
+app.use(express.json());
 
 // Rate limiter (apply globally)
 const apiLimiter = rateLimit({ windowMs: 60 * 1000, max: Number(process.env.RATE_LIMIT_MAX) || 120 });
@@ -53,9 +58,21 @@ if (process.env.ENFORCE_HTTPS === 'true') {
 }
 
 // CSRF protection for state-changing routes (stores token in cookie)
+// csurf requires cookieParser (or session) and body parsing to be in place first.
 const csrfProtection = csurf({ cookie: true });
 
-// Apply CSRF protection to mutating methods globally
+// Provide an explicit endpoint so the frontend can fetch a fresh CSRF token.
+// This route uses the csrfProtection middleware to generate a token and send it to the client.
+app.get('/api/csrf-token', csrfProtection, (req, res) => {
+  try {
+    return res.json({ csrfToken: req.csrfToken() });
+  } catch (e) {
+    return res.status(500).json({ error: 'failed to generate csrf token' });
+  }
+});
+
+// Apply CSRF protection only to mutating requests. We use a small wrapper so non-mutating
+// requests are not affected and unexpected missing cookies don't cause global failures.
 app.use((req, res, next) => {
   const mutating = ['POST', 'PUT', 'DELETE', 'PATCH'];
   if (mutating.includes(req.method)) return csrfProtection(req, res, next);
@@ -185,8 +202,21 @@ function appendAudit(action, ids, user) {
   }
 }
 function loadUsers() {
-  if (!fs.existsSync(USERS_FILE)) return [];
-  return JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+  try {
+    if (!fs.existsSync(USERS_FILE)) return [];
+    const raw = fs.readFileSync(USERS_FILE, 'utf8') || '';
+    if (!raw || !raw.trim()) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      console.warn('loadUsers: users.json is invalid JSON, returning empty list', e?.message || e);
+      return [];
+    }
+  } catch (err) {
+    console.warn('loadUsers: failed to read users file, returning empty list', err?.message || err);
+    return [];
+  }
 }
 function saveUsers(users) {
   fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2));

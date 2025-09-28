@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import API_BASE from '../utils/apiBase';
 import UserProfileForm from '../components/UserProfileForm';
 
 
@@ -29,7 +30,7 @@ const Dashboard = () => {
 
   useEffect(() => {
     setLoadingOrders(true);
-    fetch('http://localhost:3001/api/orders')
+  fetch(`${API_BASE}/api/orders`)
       .then(res => res.json())
       .then(data => {
         setOrders(data.orders || []);

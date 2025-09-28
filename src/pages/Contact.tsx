@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import API_BASE from '../utils/apiBase';
 import { motion } from 'framer-motion';
 import { MapPin, Phone, Mail, Clock, MessageCircle, Send, Facebook, Instagram, Twitter } from 'lucide-react';
 import useFormValidation from '../hooks/useFormValidation';
@@ -16,7 +17,7 @@ interface SocialLink { platform: string; url: string }
 interface StoreHours { hours: Array<{ day: string; open: string; close: string }> }
 
 const Contact = () => {
-  const API_BASE = (import.meta as any).env?.VITE_API_BASE || (window.location.hostname === 'localhost' ? 'http://localhost:3001' : '');
+  // moved to centralized API_BASE
 
   const [formData, setFormData] = useState({
     name: '',

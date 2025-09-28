@@ -6,10 +6,10 @@ import { Plus, Edit, Trash2, Package, Users, ShoppingCart, TrendingUp, Search } 
 import { Pin } from 'lucide-react';
 import { mockProducts, Product, persistProducts } from '../data/mockProducts';
 import resolveImagePath from '../utils/resolveImagePath';
+import API_BASE from '../utils/apiBase';
 
 export const AdminPage = () => {
   // use shared resolver to normalize upload/paste image URLs
-  const API_BASE = (import.meta as any).env?.VITE_API_BASE || ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') ? 'http://localhost:3001' : '');
 
   useEffect(() => {
     try {
