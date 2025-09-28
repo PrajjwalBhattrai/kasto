@@ -1,0 +1,10 @@
+[
+  {
+    "id": "1759007528653",
+    "name": "Smoke Tester",
+    "email": "smoke1759007528579@test.local",
+    "phone": "9800000000",
+    "password": "$2a$10$ePgkIbozfaJJXVecGdjmWuzw0VvibSjh2s2AxpZzvffSMoXrSF8Wu",
+    "isAdmin": true
+  }
+]

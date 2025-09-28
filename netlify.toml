@@ -1,0 +1,13 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[dev]
+  # If you want Netlify Dev behavior, configure ports here
+  # Start the backend server for local development; run `netlify dev` to proxy
+  command = "npm run start:server"
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
