@@ -11,8 +11,30 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 // import new mongo-based auth helpers (if available)
 const csurf = require('csurf');
+const mongoose = require('mongoose');
+
+// load mongoose models (created in server/models)
+const User = require('./models/User');
+const Product = require('./models/Product');
+const Order = require('./models/Order');
+const Setting = require('./models/Setting');
 
 const app = express();
+
+// Connect to MongoDB (Atlas or other) using MONGO_URI env var
+(async function connectMongo() {
+  const MONGO_URI = process.env.MONGO_URI || null;
+  if (!MONGO_URI) {
+    console.warn('MONGO_URI not set - running in file-backed compatibility mode');
+    return;
+  }
+  try {
+    await mongoose.connect(MONGO_URI, { useNewUrlParser: true, useUnifiedTopology: true });
+    console.log('Connected to MongoDB');
+  } catch (err) {
+    console.error('Failed to connect to MongoDB:', err && err.message ? err.message : err);
+  }
+})();
 
 // in-memory token stores (refresh tokens, ephemeral admin tokens)
 const refreshTokens = new Map();
@@ -61,15 +83,8 @@ if (process.env.ENFORCE_HTTPS === 'true') {
 // csurf requires cookieParser (or session) and body parsing to be in place first.
 const csrfProtection = csurf({ cookie: true });
 
-// Provide an explicit endpoint so the frontend can fetch a fresh CSRF token.
-// This route uses the csrfProtection middleware to generate a token and send it to the client.
-app.get('/api/csrf-token', csrfProtection, (req, res) => {
-  try {
-    return res.json({ csrfToken: req.csrfToken() });
-  } catch (e) {
-    return res.status(500).json({ error: 'failed to generate csrf token' });
-  }
-});
+// Expose a single explicit endpoint so the frontend can fetch a fresh CSRF token.
+// The csrfProtection middleware will generate the token and send it to the client.
 
 // Apply CSRF protection only to mutating requests. We use a small wrapper so non-mutating
 // requests are not affected and unexpected missing cookies don't cause global failures.
@@ -141,16 +156,15 @@ if (fs.existsSync(distDir)) {
         try {
           const secret = process.env.JWT_SECRET || 'dev-secret';
           const payload = jwt.verify(token, secret);
-          if (payload && payload.role === 'admin') return next();
+          if (payload && payload.role === 'admin') {
+            req.user = payload;
+            return next();
+          }
         } catch (e) {
-          // not a valid admin token
+          // invalid or expired jwt
         }
+        return res.status(401).json({ error: 'invalid token' });
       }
-      // No admin auth -> 403 Forbidden
-      // If this was an XHR/fetch expecting JSON, return JSON; otherwise return a simple HTML error page
-      const acceptsJson = (req.headers['accept'] || '').includes('application/json') || (req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest';
-      if (acceptsJson) return res.status(403).json({ error: 'forbidden' });
-      return res.status(403).send('<!DOCTYPE html><html><head><meta charset="utf-8"><title>Forbidden</title></head><body><h1>403 Forbidden</h1><p>Admin access required.</p></body></html>');
     } catch (err) {
       return res.status(403).json({ error: 'forbidden' });
     }
@@ -193,168 +207,126 @@ function writeDataJSON(filename, obj) {
 // Append an audit entry to data/audit.json
 function appendAudit(action, ids, user) {
   try {
-    const p = dataPath('audit.json');
-    const entries = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : [];
-    entries.push({ action, ids, user: user || 'unknown', timestamp: new Date().toISOString() });
-    fs.writeFileSync(p, JSON.stringify(entries, null, 2));
+    try {
+      const Audit = require('./models/Audit');
+      Audit.create({ action, ids: ids || [], user: user || 'unknown', timestamp: new Date() }).catch(() => {});
+    } catch (e) {
+      // fallback to file if DB unavailable
+      const p = dataPath('audit.json');
+      const entries = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : [];
+      entries.push({ action, ids, user: user || 'unknown', timestamp: new Date().toISOString() });
+      fs.writeFileSync(p, JSON.stringify(entries, null, 2));
+    }
   } catch (err) {
     console.warn('Failed to write audit', err?.message || err);
   }
 }
-function loadUsers() {
-  try {
-    // Ensure data dir exists
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    // If file missing, create with []
-    if (!fs.existsSync(USERS_FILE)) {
-      fs.writeFileSync(USERS_FILE, '[]', 'utf8');
-      return [];
-    }
-    const raw = fs.readFileSync(USERS_FILE, 'utf8') || '';
-    if (!raw.trim()) return [];
-    try {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch (e) {
-      console.warn('loadUsers: users.json is invalid JSON, returning empty list', e?.message || e);
-      return [];
-    }
-  } catch (err) {
-    console.warn('loadUsers: failed to read users file, returning empty list', err?.message || err);
-    return [];
-  }
-}
-function saveUsers(users) {
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(USERS_FILE, JSON.stringify(Array.isArray(users) ? users : [], null, 2), 'utf8');
-  } catch (e) {
-    console.warn('saveUsers: failed to write users file', e?.message || e);
-  }
-}
+// Note: user storage migrated to MongoDB (Mongoose). The legacy file-backed
+// helpers loadUsers/saveUsers were removed. Other JSON stores (products.json,
+// orders.json, etc.) remain accessible via readDataJSON/writeDataJSON for
+// backward compatibility where necessary.
 
 // Signup endpoint
-app.post('/api/signup', (req, res, next) => {
-  const { name, email, password, phone } = req.body;
-  // Basic server-side validation
-  if (!name || typeof name !== 'string' || name.length < 2) return res.status(400).json({ error: 'Invalid name' });
-  const emailRe = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
-  if (!email || !emailRe.test(String(email).toLowerCase())) return res.status(400).json({ error: 'Invalid email' });
-  if (!password || String(password).length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
-  if (!phone || String(phone).length < 6) return res.status(400).json({ error: 'Invalid phone' });
-  let users;
-  try { users = loadUsers(); } catch (e) { users = []; }
-  if (users.find(u => u.email === email)) {
-    return res.status(409).json({ error: 'Email already registered' });
-  }
-  // Hash the password before storing
-  const salt = bcrypt.genSaltSync(10);
-  const hashed = bcrypt.hashSync(password, salt);
-  const newUser = { id: Date.now().toString(), name, email, phone, password: hashed };
-  users.push(newUser);
-  saveUsers(users);
-
-  // Store gmail and password in Excel sheet 'Logins'
-  const wb = loadWorkbook();
-  let wsLogins = wb.Sheets['Logins'];
-  let logins;
-  if (!wsLogins) {
-    // Create sheet with header
-    logins = [['Gmail', 'Password']];
-  } else {
-    logins = XLSX.utils.sheet_to_json(wsLogins, { header: 1 });
-  }
-  // store email and hashed password in Logins sheet
-  logins.push([email, hashed]);
-  wb.Sheets['Logins'] = XLSX.utils.aoa_to_sheet(logins);
-  XLSX.writeFile(wb, FILE);
-
-  // Also append to Customers sheet so newly registered users show up in Admin customers
+app.post('/api/signup', async (req, res, next) => {
   try {
-    const wsCustomers = wb.Sheets['Customers'];
-    let customers = wsCustomers ? XLSX.utils.sheet_to_json(wsCustomers, { header: 1 }) : null;
-    if (!customers) {
-      // create header if missing
-      customers = [['Customer ID','Name','Email','Phone','Address','Date Joined']];
-    }
-    const [custHeader, ...custRows] = customers;
-    // only add if email not already present
-    const exists = custRows.some(r => String(r[2]).toLowerCase() === String(email).toLowerCase());
-    if (!exists) {
-      const newRow = [Date.now().toString(), name, email, phone || '', '', new Date().toISOString()];
-      customers.push(newRow);
-      wb.Sheets['Customers'] = XLSX.utils.aoa_to_sheet(customers);
-      XLSX.writeFile(wb, FILE);
-    }
-  } catch (err) {
-    console.warn('Failed to append signup to Customers sheet', err?.message || err);
-  }
+    const { name, email, password, phone } = req.body || {};
+    if (!name || typeof name !== 'string' || name.length < 2) return res.status(400).json({ error: 'Invalid name' });
+    const emailRe = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+    if (!email || !emailRe.test(String(email).toLowerCase())) return res.status(400).json({ error: 'Invalid email' });
+    if (!password || String(password).length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    if (!phone || String(phone).length < 6) return res.status(400).json({ error: 'Invalid phone' });
 
-  // Also persist to data/customers.json for editable JSON access
-  try {
-    const customersJson = readDataJSON('customers.json') || [];
-    const existsJson = customersJson.some(c => String(c.email).toLowerCase() === String(email).toLowerCase());
-    if (!existsJson) {
-      customersJson.push({ id: newUser.id, name, email, phone: phone || '', address: '', dateJoined: new Date().toISOString() });
-      writeDataJSON('customers.json', customersJson);
-    }
-  } catch (err) {
-    console.warn('Failed to write customers.json', err?.message || err);
-  }
+    // check existing user
+    const existing = await User.findOne({ email: String(email).toLowerCase() }).lean();
+    if (existing) return res.status(409).json({ error: 'Email already registered' });
 
-  res.json({ success: true, user: { id: newUser.id, name, email, phone: newUser.phone } });
+    const salt = bcrypt.genSaltSync(10);
+    const hashed = bcrypt.hashSync(password, salt);
+    const userDoc = await User.create({ name, email: String(email).toLowerCase(), passwordHash: hashed, phone, address: '' , role: 'customer' });
+
+    // Optionally mirror to workbook Logins and Customers for admin CSV/Excel workflows
+    try {
+      const wb = loadWorkbook();
+      let wsLogins = wb.Sheets['Logins'];
+      let logins;
+      if (!wsLogins) logins = [['Gmail', 'Password']]; else logins = XLSX.utils.sheet_to_json(wsLogins, { header: 1 });
+      logins.push([email, hashed]);
+      wb.Sheets['Logins'] = XLSX.utils.aoa_to_sheet(logins);
+      // append to Customers sheet if emails not present
+      try {
+        const wsCustomers = wb.Sheets['Customers'];
+        let customers = wsCustomers ? XLSX.utils.sheet_to_json(wsCustomers, { header: 1 }) : null;
+        if (!customers) customers = [['Customer ID','Name','Email','Phone','Address','Date Joined']];
+        const [custHeader, ...custRows] = customers;
+        const exists = custRows.some(r => String(r[2]).toLowerCase() === String(email).toLowerCase());
+        if (!exists) customers.push([userDoc._id.toString(), name, email, phone || '', '', new Date().toISOString()]);
+        wb.Sheets['Customers'] = XLSX.utils.aoa_to_sheet(customers);
+      } catch (e) {
+        console.warn('Failed to append to workbook customers', e?.message || e);
+      }
+      try { XLSX.writeFile(wb, FILE); } catch (e) { console.warn('Failed to write workbook during signup mirror', e?.message || e); }
+    } catch (e) {
+      // workbook mirror optional
+    }
+
+    return res.json({ success: true, user: { id: userDoc._id.toString(), name: userDoc.name, email: userDoc.email, phone: userDoc.phone } });
+  } catch (err) {
+    console.error('Signup error', err);
+    return res.status(500).json({ error: err && err.message ? err.message : 'internal' });
+  }
 });
 
 // Login endpoint (issues access + refresh tokens)
-app.post('/api/login', (req, res, next) => {
-  const { email, password } = req.body;
-  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
-  let users;
-  try { users = loadUsers(); } catch (e) { users = []; }
-  const user = users.find(u => String(u.email).toLowerCase() === String(email).toLowerCase());
-  if (!user) return res.status(401).json({ error: 'Invalid credentials' });
-
-  const stored = user.password || '';
-  let match = false;
-  if (typeof stored === 'string' && (stored.startsWith('$2a$') || stored.startsWith('$2b$') || stored.startsWith('$2y$'))) {
-    match = bcrypt.compareSync(password, stored);
-  } else {
-    match = password === stored;
-    if (match) {
-      const salt = bcrypt.genSaltSync(10);
-      user.password = bcrypt.hashSync(password, salt);
-      saveUsers(users);
-    }
-  }
-
-  if (!match) return res.status(401).json({ error: 'Invalid credentials' });
-
+app.post('/api/login', async (req, res, next) => {
   try {
-    const secret = process.env.JWT_SECRET || 'dev-secret';
-    const accessExpiry = process.env.JWT_EXPIRY || '2h';
-    const token = jwt.sign({ id: user.id, email: user.email, role: user.isAdmin ? 'admin' : 'user' }, secret, { expiresIn: accessExpiry });
+    const { email, password } = req.body || {};
+    if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+    const user = await User.findOne({ email: String(email).toLowerCase() });
+    if (!user) return res.status(401).json({ error: 'Invalid credentials' });
 
-    // create a refresh token (opaque) and store server-side
-    const refreshToken = crypto.randomBytes(32).toString('hex');
-    const refreshExpiry = process.env.REFRESH_TOKEN_EXPIRY || '7d';
-    const refreshExpiresAt = Date.now() + parseRefreshExpiryToMs(refreshExpiry);
-    refreshTokens.set(refreshToken, { id: user.id, email: user.email, expiresAt: refreshExpiresAt });
+    const stored = user.passwordHash || '';
+    let match = false;
+    if (typeof stored === 'string' && stored.startsWith('$2')) {
+      match = bcrypt.compareSync(password, stored);
+    } else {
+      match = password === stored;
+      if (match) {
+        const salt = bcrypt.genSaltSync(10);
+        user.passwordHash = bcrypt.hashSync(password, salt);
+        await user.save();
+      }
+    }
+    if (!match) return res.status(401).json({ error: 'Invalid credentials' });
 
-    // set cookies
-    const cookieOpts = { httpOnly: true, sameSite: 'lax' };
-    if (process.env.ENFORCE_HTTPS === 'true') cookieOpts.secure = true;
-    if (process.env.JWT_COOKIE_MAX_AGE) cookieOpts.maxAge = Number(process.env.JWT_COOKIE_MAX_AGE);
-    res.cookie('token', token, cookieOpts);
+    try {
+      const secret = process.env.JWT_SECRET || 'dev-secret';
+      const accessExpiry = process.env.JWT_EXPIRY || '2h';
+      const token = jwt.sign({ id: user._id.toString(), email: user.email, role: user.role === 'admin' ? 'admin' : 'user' }, secret, { expiresIn: accessExpiry });
 
-    const refreshCookieOpts = { httpOnly: true, sameSite: 'lax' };
-    if (process.env.ENFORCE_HTTPS === 'true') refreshCookieOpts.secure = true;
-    try { refreshCookieOpts.maxAge = Number(parseRefreshExpiryToMs(refreshExpiry)); } catch (e) {}
-    res.cookie('refreshToken', refreshToken, refreshCookieOpts);
+      // create a refresh token (opaque) and store server-side
+      const refreshToken = crypto.randomBytes(32).toString('hex');
+      const refreshExpiry = process.env.REFRESH_TOKEN_EXPIRY || '7d';
+      const refreshExpiresAt = Date.now() + parseRefreshExpiryToMs(refreshExpiry);
+      refreshTokens.set(refreshToken, { id: user._id.toString(), email: user.email, expiresAt: refreshExpiresAt });
 
-    // ensure token always returned in JSON (helps client-side role checks)
-    return res.json({ success: true, user: { id: user.id, name: user.name, email: user.email }, token, refreshToken });
-  } catch (e) {
-    return res.json({ success: true, user: { id: user.id, name: user.name, email: user.email } });
+      // set cookies
+      const cookieOpts = { httpOnly: true, sameSite: 'lax' };
+      if (process.env.ENFORCE_HTTPS === 'true') cookieOpts.secure = true;
+      if (process.env.JWT_COOKIE_MAX_AGE) cookieOpts.maxAge = Number(process.env.JWT_COOKIE_MAX_AGE);
+      res.cookie('token', token, cookieOpts);
+
+      const refreshCookieOpts = { httpOnly: true, sameSite: 'lax' };
+      if (process.env.ENFORCE_HTTPS === 'true') refreshCookieOpts.secure = true;
+      try { refreshCookieOpts.maxAge = Number(parseRefreshExpiryToMs(refreshExpiry)); } catch (e) {}
+      res.cookie('refreshToken', refreshToken, refreshCookieOpts);
+
+      return res.json({ success: true, user: { id: user._id.toString(), name: user.name, email: user.email }, token, refreshToken });
+    } catch (e) {
+      return res.json({ success: true, user: { id: user._id.toString(), name: user.name, email: user.email } });
+    }
+  } catch (err) {
+    console.error('Login error', err);
+    return res.status(500).json({ error: err && err.message ? err.message : 'internal' });
   }
 });
 
@@ -375,7 +347,7 @@ function parseRefreshExpiryToMs(spec) {
 }
 
 // Refresh endpoint
-app.post('/api/refresh', (req, res) => {
+app.post('/api/refresh', async (req, res) => {
   try {
     const incoming = req.cookies && req.cookies.refreshToken ? req.cookies.refreshToken : (req.headers['x-refresh-token'] || null);
     if (!incoming) return res.status(401).json({ error: 'no refresh token' });
@@ -385,10 +357,13 @@ app.post('/api/refresh', (req, res) => {
       refreshTokens.delete(String(incoming));
       return res.status(401).json({ error: 'refresh token expired' });
     }
-    // lookup user to get role
-    const users = loadUsers();
-    const user = users.find(u => String(u.id) === String(stored.id) || String(u.email).toLowerCase() === String(stored.email).toLowerCase());
-    const role = user && user.isAdmin ? 'admin' : 'user';
+    // lookup user in MongoDB to get role
+    let user = null;
+    try {
+      if (stored.id) user = await User.findById(String(stored.id)).lean();
+      if (!user && stored.email) user = await User.findOne({ email: String(stored.email).toLowerCase() }).lean();
+    } catch (e) { /* ignore and fallback to default role */ }
+    const role = user && user.role === 'admin' ? 'admin' : 'user';
     const secret = process.env.JWT_SECRET || 'dev-secret';
     const accessExpiry = process.env.JWT_EXPIRY || '2h';
     const newToken = jwt.sign({ id: stored.id, email: stored.email, role }, secret, { expiresIn: accessExpiry });
@@ -446,43 +421,33 @@ app.get('/api/me', (req, res) => {
 
 // --- Simple user management endpoints (for admin management UI) ---
 // Get all users
-app.get('/api/users', requireAdminAuth, (req, res, next) => {
+app.get('/api/users', requireAdminAuth, async (req, res, next) => {
   try {
-    const users = loadUsers();
-    // do not return passwords but include isAdmin so UI can render and manage roles
-    const safe = users.map(u => ({ id: u.id, name: u.name, email: u.email, phone: u.phone, isAdmin: !!u.isAdmin }));
+    const users = await User.find({}, 'name email phone role').lean();
+    const safe = (users || []).map(u => ({ id: u._id.toString(), name: u.name, email: u.email, phone: u.phone, role: u.role }));
     res.json({ users: safe });
   } catch (err) {
-    res.status(500).json({ error: 'failed to load users' });
+    res.status(500).json({ error: err && err.message ? err.message : 'failed to load users' });
   }
 });
 
 // Update a user (e.g., toggle isAdmin) — only admins can perform this
-app.put('/api/users/:id', requireAdminAuth, (req, res, next) => {
+app.put('/api/users/:id', requireAdminAuth, async (req, res, next) => {
   try {
     const id = String(req.params.id || '');
     const payload = req.body || {};
-    // protect environment admin account
     if (id === 'env-admin') return res.status(403).json({ error: 'cannot modify env-admin' });
-  let users;
-  try { users = loadUsers(); } catch (e) { users = []; }
-    const idx = users.findIndex(u => String(u.id) === id);
-    if (idx === -1) return res.status(404).json({ error: 'not found' });
-    const user = users[idx];
-    // allow toggling isAdmin
-    if (typeof payload.isAdmin !== 'undefined') {
-      user.isAdmin = !!payload.isAdmin;
-    }
-    // allow updating phone/name if provided (safe fields only)
-    if (typeof payload.name === 'string') user.name = payload.name;
-    if (typeof payload.phone === 'string') user.phone = payload.phone;
-    users[idx] = user;
-    saveUsers(users);
+    const updates = {};
+    if (typeof payload.isAdmin !== 'undefined') updates.role = payload.isAdmin ? 'admin' : 'customer';
+    if (typeof payload.name === 'string') updates.name = payload.name;
+    if (typeof payload.phone === 'string') updates.phone = payload.phone;
+    const updated = await User.findByIdAndUpdate(id, updates, { new: true }).lean();
+    if (!updated) return res.status(404).json({ error: 'not found' });
     appendAudit('update_user', [id], req.ip || req.headers['x-forwarded-for'] || 'server');
-    return res.json({ success: true, user: { id: user.id, name: user.name, email: user.email, phone: user.phone, isAdmin: !!user.isAdmin } });
+    return res.json({ success: true, user: { id: updated._id.toString(), name: updated.name, email: updated.email, phone: updated.phone, role: updated.role } });
   } catch (err) {
     console.warn('Failed to update user', err?.message || err);
-    return res.status(500).json({ error: 'failed to update user' });
+    return res.status(500).json({ error: err && err.message ? err.message : 'failed to update user' });
   }
 });
 
@@ -491,32 +456,25 @@ app.put('/api/users/:id', requireAdminAuth, (req, res, next) => {
 // entries then creation requires admin auth (requireAdminAuth). This allows initial setup on fresh installs.
 app.post('/api/users', async (req, res, next) => {
   try {
-  let users;
-  try { users = loadUsers(); } catch (e) { users = []; }
-    const hasAnyAdmin = Array.isArray(users) && users.some(u => !!u.isAdmin);
-    if (hasAnyAdmin) {
-      // If there are existing admins, enforce admin auth
+    const adminCount = await User.countDocuments({ role: 'admin' });
+    if (adminCount > 0) {
+      // require admin auth if admins already exist
       return requireAdminAuth(req, res, () => app._router.handle(req, res, next));
     }
-    // otherwise allow to continue to creation handler below without requireAdminAuth
   } catch (e) {
-    // On error reading users, fall back to requiring auth
     return requireAdminAuth(req, res, () => app._router.handle(req, res, next));
   }
-}, (req, res) => {
+}, async (req, res) => {
   try {
     const { name, email, password, phone } = req.body || {};
     if (!name || !email || !password) return res.status(400).json({ error: 'name,email,password required' });
-    const users = loadUsers();
-    if (users.find(u => String(u.email).toLowerCase() === String(email).toLowerCase())) return res.status(409).json({ error: 'email exists' });
+    const exists = await User.findOne({ email: String(email).toLowerCase() });
+    if (exists) return res.status(409).json({ error: 'email exists' });
     const salt = bcrypt.genSaltSync(10);
     const hashed = bcrypt.hashSync(password, salt);
-    // mark accounts created here as admin accounts
-    const newUser = { id: Date.now().toString(), name, email, phone: phone || '', password: hashed, isAdmin: true };
-    users.push(newUser);
-    saveUsers(users);
-    appendAudit('create_user', [newUser.id], req.ip || req.headers['x-forwarded-for'] || 'server');
-    res.json({ success: true, user: { id: newUser.id, name: newUser.name, email: newUser.email, phone: newUser.phone } });
+    const newUser = await User.create({ name, email: String(email).toLowerCase(), passwordHash: hashed, phone: phone || '', role: 'admin' });
+    appendAudit('create_user', [newUser._id.toString()], req.ip || req.headers['x-forwarded-for'] || 'server');
+    res.json({ success: true, user: { id: newUser._id.toString(), name: newUser.name, email: newUser.email, phone: newUser.phone } });
   } catch (err) {
     console.warn('Failed to create user', err?.message || err);
     res.status(500).json({ error: 'internal' });
@@ -524,24 +482,19 @@ app.post('/api/users', async (req, res, next) => {
 });
 
 // Delete a user by id
-app.delete('/api/users/:id', requireAdminAuth, (req, res, next) => {
+app.delete('/api/users/:id', requireAdminAuth, async (req, res, next) => {
   try {
     const id = req.params.id;
-    // protect environment admin and superadmins from deletion
     if (String(id) === 'env-admin') return res.status(403).json({ error: 'cannot delete env-admin' });
-  let users;
-  try { users = loadUsers(); } catch (e) { users = []; }
-    const before = users.length;
-    const target = users.find(u => String(u.id) === String(id));
-    if (target && (target.role === 'superadmin' || target.isEnvAdmin)) return res.status(403).json({ error: 'cannot delete superadmin or protected account' });
-    users = users.filter(u => String(u.id) !== String(id));
-    if (users.length === before) return res.status(404).json({ error: 'not found' });
-  saveUsers(users);
+    const target = await User.findById(id).lean();
+    if (!target) return res.status(404).json({ error: 'not found' });
+    if (target.role === 'superadmin' || target.isEnvAdmin) return res.status(403).json({ error: 'cannot delete superadmin or protected account' });
+    await User.findByIdAndDelete(id);
     appendAudit('delete_user', [id], req.ip || req.headers['x-forwarded-for'] || 'server');
     res.json({ success: true });
   } catch (err) {
     console.warn('Failed to delete user', err?.message || err);
-    res.status(500).json({ error: 'internal' });
+    res.status(500).json({ error: err && err.message ? err.message : 'internal' });
   }
 });
 
@@ -596,60 +549,58 @@ const getUserFromToken = (mongoAuth && mongoAuth.getUserFromToken) ? mongoAuth.g
 };
 
 // Admin login that authenticates against users.json where users can have isAdmin=true
-app.post('/api/admin/login', (req, res, next) => {
-  const { email, password } = req.body || {};
-  if (!email || !password) return res.status(400).json({ error: 'email and password required' });
-  let users;
-  try { users = loadUsers(); } catch (e) { users = []; }
-  const user = users.find(u => String(u.email).toLowerCase() === String(email).toLowerCase());
-  // If user exists in file, check password and isAdmin flag
-  if (user) {
-    const stored = user.password || '';
-    let match = false;
-    if (typeof stored === 'string' && (stored.startsWith('$2a$') || stored.startsWith('$2b$') || stored.startsWith('$2y$'))) {
-      match = bcrypt.compareSync(password, stored);
-    } else {
-      match = password === stored;
-      if (match) {
-        // re-hash legacy plaintext
-        const salt = bcrypt.genSaltSync(10);
-        user.password = bcrypt.hashSync(password, salt);
-        saveUsers(users);
+app.post('/api/admin/login', async (req, res, next) => {
+  try {
+    const { email, password } = req.body || {};
+    if (!email || !password) return res.status(400).json({ error: 'email and password required' });
+    // try DB-backed user
+    try {
+      const user = await User.findOne({ email: String(email).toLowerCase() });
+      if (user) {
+        const stored = user.passwordHash || '';
+        const match = (typeof stored === 'string' && stored.startsWith('$2')) ? bcrypt.compareSync(password, stored) : (password === stored);
+        if (!match) return res.status(401).json({ error: 'invalid credentials' });
+        if (user.role !== 'admin' && user.role !== 'superadmin') return res.status(403).json({ error: 'not an admin' });
+        try {
+          const secret = process.env.JWT_SECRET || 'dev-secret';
+          const token = jwt.sign({ id: user._id.toString(), email: user.email, role: 'admin' }, secret, { expiresIn: process.env.JWT_EXPIRY || '4h' });
+          const legacy = crypto.randomBytes(24).toString('hex');
+          adminTokens.set(legacy, { id: user._id.toString(), email: user.email });
+          appendAudit('admin_login', [user._id.toString()], req.ip || req.headers['x-forwarded-for'] || 'server');
+          return res.json({ success: true, token, legacyToken: legacy });
+        } catch (e) {
+          const token = crypto.randomBytes(24).toString('hex');
+          adminTokens.set(token, { id: user._id.toString(), email: user.email });
+          appendAudit('admin_login', [user._id.toString()], req.ip || req.headers['x-forwarded-for'] || 'server');
+          return res.json({ success: true, token });
+        }
+      }
+    } catch (e) {
+      // fallthrough to legacy env-admin check
+      console.warn('DB lookup for admin login failed', e?.message || e);
+    }
+
+    // fallback: allow environment admin credentials for bootstrap
+    const ADMIN_USER = process.env.ADMIN_USER || 'admin';
+    const ADMIN_PASS = process.env.ADMIN_PASS || 'password';
+    if (String(email) === ADMIN_USER && String(password) === ADMIN_PASS) {
+      try {
+        const secret = process.env.JWT_SECRET || 'dev-secret';
+        const token = jwt.sign({ id: 'env-admin', email: ADMIN_USER, role: 'admin' }, secret, { expiresIn: process.env.JWT_EXPIRY || '4h' });
+        const legacy = crypto.randomBytes(24).toString('hex');
+        adminTokens.set(legacy, { id: 'env-admin', email: ADMIN_USER });
+        return res.json({ success: true, token, legacyToken: legacy });
+      } catch (e) {
+        const token = crypto.randomBytes(24).toString('hex');
+        adminTokens.set(token, { id: 'env-admin', email: ADMIN_USER });
+        return res.json({ success: true, token });
       }
     }
-    if (!match) return res.status(401).json({ error: 'invalid credentials' });
-    if (!user.isAdmin) return res.status(403).json({ error: 'not an admin' });
-    try {
-      const secret = process.env.JWT_SECRET || 'dev-secret';
-      const token = jwt.sign({ id: user.id, email: user.email, role: 'admin' }, secret, { expiresIn: process.env.JWT_EXPIRY || '4h' });
-      const legacy = crypto.randomBytes(24).toString('hex');
-      adminTokens.set(legacy, { id: user.id, email: user.email });
-      appendAudit('admin_login', [user.id], req.ip || req.headers['x-forwarded-for'] || 'server');
-      return res.json({ success: true, token, legacyToken: legacy });
-    } catch (e) {
-      const token = crypto.randomBytes(24).toString('hex');
-      adminTokens.set(token, { id: user.id, email: user.email });
-      appendAudit('admin_login', [user.id], req.ip || req.headers['x-forwarded-for'] || 'server');
-      return res.json({ success: true, token });
-    }
+    return res.status(401).json({ error: 'invalid credentials' });
+  } catch (err) {
+    console.error('Admin login error', err);
+    return res.status(500).json({ error: err && err.message ? err.message : 'internal' });
   }
-  // fallback: allow environment admin credentials for bootstrap
-  const ADMIN_USER = process.env.ADMIN_USER || 'admin';
-  const ADMIN_PASS = process.env.ADMIN_PASS || 'password';
-  if (String(email) === ADMIN_USER && String(password) === ADMIN_PASS) {
-    try {
-      const secret = process.env.JWT_SECRET || 'dev-secret';
-      const token = jwt.sign({ id: 'env-admin', email: ADMIN_USER, role: 'admin' }, secret, { expiresIn: process.env.JWT_EXPIRY || '4h' });
-      const legacy = crypto.randomBytes(24).toString('hex');
-      adminTokens.set(legacy, { id: 'env-admin', email: ADMIN_USER });
-      return res.json({ success: true, token, legacyToken: legacy });
-    } catch (e) {
-      const token = crypto.randomBytes(24).toString('hex');
-      adminTokens.set(token, { id: 'env-admin', email: ADMIN_USER });
-      return res.json({ success: true, token });
-    }
-  }
-  return res.status(401).json({ error: 'invalid credentials' });
 });
 
 function loadWorkbook() {
@@ -797,13 +748,13 @@ function loadWorkbook() {
   return fresh;
 }
 
-app.post('/api/order', (req, res) => {
-  // use let so we can reassign order if missing
-  let { order, customer, productUpdates } = req.body;
-  console.log('Received order:', order);
-  console.log('Received customer:', customer);
-  console.log('Received productUpdates:', productUpdates);
-  const wb = loadWorkbook();
+app.post('/api/order', async (req, res) => {
+  try {
+    let { order, customer, productUpdates } = req.body || {};
+    console.log('Received order:', order);
+    console.log('Received customer:', customer);
+    console.log('Received productUpdates:', productUpdates);
+    const wb = loadWorkbook();
 
   // Ensure order object and id exist (generate server-side if frontend didn't provide one)
   if (!order || typeof order !== 'object') {
@@ -853,78 +804,34 @@ app.post('/api/order', (req, res) => {
   }
   wb.Sheets['Products'] = XLSX.utils.aoa_to_sheet(products);
 
-  XLSX.writeFile(wb, FILE);
-  console.log('Order and customer saved to', FILE);
+    try { XLSX.writeFile(wb, FILE); } catch (e) { console.warn('Failed writing workbook during order', e?.message || e); }
+    console.log('Order and customer saved to', FILE);
 
-  try {
-    // update customers.json too
-    const customersJson = readDataJSON('customers.json') || [];
-    const exists = customersJson.some(c => String(c.email).toLowerCase() === String(customer.email).toLowerCase());
-    if (!exists) {
-      customersJson.push({ id: customer.id, name: customer.name, email: customer.email, phone: customer.phone || '', address: customer.address || '', dateJoined: customer.dateJoined || new Date().toISOString() });
-    } else {
-      // if exists, append order history field if needed
-      for (let c of customersJson) {
-        if (String(c.email).toLowerCase() === String(customer.email).toLowerCase()) {
-          c.phone = customer.phone || c.phone || '';
-          c.address = customer.address || c.address || '';
-        }
-      }
-    }
-    writeDataJSON('customers.json', customersJson);
-    console.log('customers.json updated');
-  } catch (err) {
-    console.warn('Failed to update customers.json', err?.message || err);
-  }
-
-  // Also append to data/orders.json for JSON store (store full structured order)
-  try {
-    const ordersJson = readDataJSON('orders.json') || [];
-    const toStore = {
-      orderId: order.id,
-      customerId: order.customerId || (customer && customer.id) || null,
-      customerName: order.customerName,
-      email: order.email,
-      phone: order.phone,
-      products: order.products || [],
-      total: order.total ?? priceSum,
-      timestamp: order.date || new Date().toISOString(),
-      status: order.paymentStatus || order.status || 'new'
-    };
-    ordersJson.push(toStore);
-    writeDataJSON('orders.json', ordersJson);
-    console.log('orders.json updated');
-  } catch (err) {
-    console.warn('Failed to write orders.json', err?.message || err);
-  }
-
-  // Persist product stock updates to data/products.json if productUpdates provided
-  try {
-    if (Array.isArray(productUpdates) && productUpdates.length) {
-      const productsJson = readDataJSON('products.json') || [];
-      let mutated = false;
-      for (const upd of productUpdates) {
-        const pid = upd.productId || upd.id || upd.productId;
-        const newStock = typeof upd.newStock !== 'undefined' ? Number(upd.newStock) : (typeof upd.newStock === 'undefined' && typeof upd.newStock !== 'number' ? undefined : upd.newStock);
-        if (typeof newStock === 'number') {
-          const idx = productsJson.findIndex(p => String(p.id) === String(pid) || String(p.productId) === String(pid));
-          if (idx !== -1) {
-            productsJson[idx].stock = newStock;
-            mutated = true;
+    // Persist order in MongoDB
+    try {
+      const customerId = customer && customer.id ? customer.id : null;
+      const orderDoc = await Order.create({ customerId: customerId ? customerId : null, items: (order.products || []).map(p => ({ productId: p.id || p.productId, quantity: Number(p.qty || p.quantity || 1), size: p.size, color: p.color })), total: Number(order.total || priceSum || 0), status: order.paymentStatus || order.status || 'new' });
+      // update product stocks in DB if productUpdates provided
+      if (Array.isArray(productUpdates) && productUpdates.length) {
+        for (const upd of productUpdates) {
+          const pid = upd.productId || upd.id || upd.productId;
+          const newStock = typeof upd.newStock !== 'undefined' ? Number(upd.newStock) : undefined;
+          if (pid && typeof newStock === 'number') {
+            try { await Product.findByIdAndUpdate(String(pid), { $set: { stock: newStock } }); } catch (e) { /* ignore per-item errors */ }
           }
         }
       }
-      if (mutated) {
-        writeDataJSON('products.json', productsJson);
-        console.log('products.json updated');
-      }
+      appendAudit('create_order', [orderDoc._id.toString()], req.ip || req.headers['x-forwarded-for'] || 'server');
+      return res.json({ success: true, orderId: orderDoc._id.toString() });
+    } catch (e) {
+      console.warn('Failed to persist order to DB', e?.message || e);
+      appendAudit('create_order', [order.id], req.ip || req.headers['x-forwarded-for'] || 'server');
+      return res.json({ success: true, orderId: order.id });
     }
   } catch (err) {
-    console.warn('Failed to update products.json', err?.message || err);
+    console.error('POST /api/order error', err);
+    return res.status(500).json({ error: err && err.message ? err.message : 'internal' });
   }
-
-  appendAudit('create_order', [order.id], req.ip || req.headers['x-forwarded-for'] || 'server');
-  res.json({ success: true, orderId: order.id });
 });
 
 // Global JSON error handler: ensure any uncaught errors return JSON (not HTML)
@@ -988,80 +895,99 @@ app.get('/api/orders', (req, res) => {
 });
 
 // Also provide JSON-backed orders endpoint
-app.get('/api/orders/json', (req, res) => {
-  const orders = readDataJSON('orders.json') || [];
-  res.json({ orders });
+app.get('/api/orders/json', async (req, res) => {
+  try {
+    const orders = await Order.find({}).lean();
+    return res.json({ orders });
+  } catch (err) {
+    console.warn('Failed to read orders from DB', err?.message || err);
+    const orders = readDataJSON ? (readDataJSON('orders.json') || []) : [];
+    return res.json({ orders });
+  }
 });
 
-// Get all customers
-app.get('/api/customers', (req, res) => {
-  const wb = loadWorkbook();
-  const wsCustomers = wb.Sheets['Customers'];
-  const customers = XLSX.utils.sheet_to_json(wsCustomers, { header: 1 });
-  const [header, ...rows] = customers;
-  const custObjs = rows.map(row => {
-    const obj = {};
-    header.forEach((key, i) => { obj[key] = row[i]; });
-    return obj;
-  });
-  res.json({ customers: custObjs });
+// Get all customers (DB-backed; fall back to workbook/file if DB fails)
+app.get('/api/customers', async (req, res) => {
+  try {
+    const customers = await User.find({}).lean();
+    const custObjs = customers.map(u => ({ id: u._id.toString(), name: u.name, email: u.email, phone: u.phone, role: u.role }));
+    return res.json({ customers: custObjs });
+  } catch (e) {
+    console.warn('Failed to read customers from DB, falling back to workbook/file', e?.message || e);
+    const wb = loadWorkbook();
+    const wsCustomers = wb.Sheets['Customers'];
+    const customers = XLSX.utils.sheet_to_json(wsCustomers, { header: 1 });
+    const [header, ...rows] = customers;
+    const custObjs = rows.map(row => { const obj = {}; header.forEach((key, i) => { obj[key] = row[i]; }); return obj; });
+    return res.json({ customers: custObjs });
+  }
 });
 
-// JSON-backed customers
-app.get('/api/customers/json', (req, res) => {
-  const customers = readDataJSON('customers.json') || [];
-  res.json({ customers });
+// JSON-backed customers (file fallback)
+app.get('/api/customers/json', async (req, res) => {
+  try {
+    const customers = await User.find({}).lean();
+    return res.json({ customers });
+  } catch (e) {
+    console.warn('Failed to read customers from DB, falling back to file', e?.message || e);
+    const customers = typeof readDataJSON === 'function' ? (readDataJSON('customers.json') || []) : [];
+    return res.json({ customers });
+  }
 });
 
 // Update order status or fields by Order ID
-app.put('/api/order/:id', (req, res) => {
+app.put('/api/order/:id', async (req, res) => {
   const id = req.params.id;
   const updates = req.body || {};
-  const wb = loadWorkbook();
-  const wsOrders = wb.Sheets['Orders'];
-  const orders = XLSX.utils.sheet_to_json(wsOrders, { header: 1 });
-  const [header, ...rows] = orders;
-  const idx = rows.findIndex(r => String(r[0]) === String(id));
-  if (idx === -1) return res.status(404).json({ error: 'Order not found' });
-  const row = rows[idx];
-  // apply updates by header key
-  Object.keys(updates).forEach(k => {
-    const col = header.indexOf(k);
-    if (col >= 0) row[col] = updates[k];
-  });
-  rows[idx] = row;
-  wb.Sheets['Orders'] = XLSX.utils.aoa_to_sheet([header, ...rows]);
-  XLSX.writeFile(wb, FILE);
-  res.json({ success: true });
+  try {
+    // update DB order if present
+    try { await Order.findByIdAndUpdate(id, updates); } catch (e) { /* ignore DB errors */ }
+    const wb = loadWorkbook();
+    const wsOrders = wb.Sheets['Orders'];
+    const orders = XLSX.utils.sheet_to_json(wsOrders, { header: 1 });
+    const [header, ...rows] = orders;
+    const idx = rows.findIndex(r => String(r[0]) === String(id));
+    if (idx === -1) return res.status(404).json({ error: 'Order not found' });
+    const row = rows[idx];
+    // apply updates by header key
+    Object.keys(updates).forEach(k => {
+      const col = header.indexOf(k);
+      if (col >= 0) row[col] = updates[k];
+    });
+    rows[idx] = row;
+    wb.Sheets['Orders'] = XLSX.utils.aoa_to_sheet([header, ...rows]);
+    try { XLSX.writeFile(wb, FILE); } catch (e) { console.warn('Failed to write workbook for order update', e?.message || e); }
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Failed to update order', err);
+    res.status(500).json({ error: err && err.message ? err.message : 'failed' });
+  }
 });
 
 // Delete order by Order ID
-app.delete('/api/order/:id', (req, res) => {
+app.delete('/api/order/:id', async (req, res) => {
   const id = req.params.id;
-  const wb = loadWorkbook();
-  const wsOrders = wb.Sheets['Orders'];
-  const orders = XLSX.utils.sheet_to_json(wsOrders, { header: 1 });
-  const [header, ...rows] = orders;
-  const idx = rows.findIndex(r => String(r[0]) === String(id));
-  if (idx !== -1) {
-    rows.splice(idx, 1);
-    wb.Sheets['Orders'] = XLSX.utils.aoa_to_sheet([header, ...rows]);
-    XLSX.writeFile(wb, FILE);
-    console.log('Order deleted from Excel:', id);
-  } else {
-    console.log('Order id not found in Excel, will still attempt to remove from JSON store:', id);
-  }
-  // Also remove from JSON-backed orders if present
   try {
-    let ordersJson = readDataJSON('orders.json') || [];
-    const before = ordersJson.length;
-    ordersJson = ordersJson.filter(o => String(o.orderId || o.id) !== String(id));
-    if (ordersJson.length !== before) writeDataJSON('orders.json', ordersJson);
+    try { await Order.findByIdAndDelete(id); } catch (e) { /* ignore DB errors */ }
+    const wb = loadWorkbook();
+    const wsOrders = wb.Sheets['Orders'];
+    const orders = XLSX.utils.sheet_to_json(wsOrders, { header: 1 });
+    const [header, ...rows] = orders;
+    const idx = rows.findIndex(r => String(r[0]) === String(id));
+    if (idx !== -1) {
+      rows.splice(idx, 1);
+      wb.Sheets['Orders'] = XLSX.utils.aoa_to_sheet([header, ...rows]);
+      try { XLSX.writeFile(wb, FILE); } catch (e) { console.warn('Failed to write workbook during order delete', e?.message || e); }
+      console.log('Order deleted from Excel:', id);
+    } else {
+      console.log('Order id not found in Excel', id);
+    }
     appendAudit('delete_order', [id], req.ip || req.headers['x-forwarded-for'] || 'server');
-  } catch (e) {
-    console.warn('Failed to update orders.json on delete', e?.message || e);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Failed to delete order', err);
+    res.status(500).json({ error: err && err.message ? err.message : 'failed' });
   }
-  res.json({ success: true });
 });
 
 // Update customer by Customer ID
@@ -1086,16 +1012,17 @@ app.put('/api/customer/:id', (req, res) => {
 });
 
 // Update submission by id or generated key (email::timestamp)
-app.put('/api/submission/:id', (req, res) => {
+// Update submission by id or generated key (email::timestamp)
+app.put('/api/submission/:id', async (req, res) => {
   try {
+    const Submission = require('./models/Submission');
     const id = req.params.id;
-    const subs = readDataJSON('submissions.json') || [];
-    const idx = subs.findIndex(i => String(i.id) === String(id) || `${i.email}::${i.timestamp}` === String(id));
-    if (idx === -1) return res.status(404).json({ success: false, error: 'Submission not found' });
-    subs[idx] = { ...subs[idx], ...req.body };
-    writeDataJSON('submissions.json', subs);
+    const sub = await Submission.findOne({ $or: [{ id: id }, { $expr: { $eq: [ { $concat: ["$email","::","$timestamp"] }, id ] } }] });
+    if (!sub) return res.status(404).json({ success: false, error: 'Submission not found' });
+    Object.assign(sub, req.body);
+    await sub.save();
     appendAudit('update_submission', [id], req.ip || req.headers['x-forwarded-for'] || 'server');
-    res.json({ success: true, submission: subs[idx] });
+    res.json({ success: true, submission: sub });
   } catch (err) {
     console.warn('Failed to update submission', err?.message || err);
     res.status(500).json({ success: false, error: 'internal' });
@@ -1103,14 +1030,12 @@ app.put('/api/submission/:id', (req, res) => {
 });
 
 // Delete submission by id or generated key (email::timestamp)
-app.delete('/api/submission/:id', (req, res) => {
+app.delete('/api/submission/:id', async (req, res) => {
   try {
+    const Submission = require('./models/Submission');
     const id = req.params.id;
-    let subs = readDataJSON('submissions.json') || [];
-    const before = subs.length;
-    subs = subs.filter(i => !(String(i.id) === String(id) || `${i.email}::${i.timestamp}` === String(id)));
-    if (subs.length === before) return res.status(404).json({ success: false, error: 'not found' });
-    writeDataJSON('submissions.json', subs);
+    const result = await Submission.deleteOne({ $or: [{ id: id }, { $expr: { $eq: [ { $concat: ["$email","::","$timestamp"] }, id ] } }] });
+    if (!result || result.deletedCount === 0) return res.status(404).json({ success: false, error: 'not found' });
     appendAudit('delete_submission', [id], req.ip || req.headers['x-forwarded-for'] || 'server');
     console.log('Deleted submission:', id);
     res.json({ success: true });
@@ -1121,7 +1046,7 @@ app.delete('/api/submission/:id', (req, res) => {
 });
 
 // Bulk delete orders (body: { ids: [] })
-app.post('/api/orders/bulk-delete', (req, res) => {
+app.post('/api/orders/bulk-delete', async (req, res) => {
   const ids = req.body && Array.isArray(req.body.ids) ? req.body.ids.map(String) : [];
   if (!ids.length) return res.status(400).json({ error: 'No ids' });
   const wb = loadWorkbook();
@@ -1133,16 +1058,21 @@ app.post('/api/orders/bulk-delete', (req, res) => {
   XLSX.writeFile(wb, FILE);
   // update orders.json too
   try {
-    let ordersJson = readDataJSON('orders.json') || [];
-    ordersJson = ordersJson.filter(o => !ids.includes(String(o.orderId || o.id)));
-    writeDataJSON('orders.json', ordersJson);
+    // also remove from MongoDB orders collection
+    try { await Order.deleteMany({ _id: { $in: ids } }); } catch (e) { /* ignore */ }
+    // fallback: update orders.json if present
+    try {
+      let ordersJson = typeof readDataJSON === 'function' ? (readDataJSON('orders.json') || []) : [];
+      ordersJson = ordersJson.filter(o => !ids.includes(String(o.orderId || o.id)));
+      if (typeof writeDataJSON === 'function') writeDataJSON('orders.json', ordersJson);
+    } catch (e) { /* ignore */ }
   } catch (e) { }
   appendAudit('bulk_delete_orders', ids, req.ip || req.headers['x-forwarded-for'] || 'server');
   res.json({ success: true });
 });
 
 // Bulk delete customers
-app.post('/api/customers/bulk-delete', (req, res) => {
+app.post('/api/customers/bulk-delete', async (req, res) => {
   const ids = req.body && Array.isArray(req.body.ids) ? req.body.ids.map(String) : [];
   if (!ids.length) return res.status(400).json({ error: 'No ids' });
   // tolerant matching helper: checks row first-col and any common identifiers
@@ -1174,7 +1104,9 @@ app.post('/api/customers/bulk-delete', (req, res) => {
   try { XLSX.writeFile(wb, FILE); } catch (e) { console.warn('Failed to write workbook after bulk customer delete', e?.message || e); }
 
   try {
-    let customersJson = readDataJSON('customers.json') || [];
+    // also try to delete users in MongoDB by _id or email
+    try { await User.deleteMany({ _id: { $in: ids } }); } catch (e) { /* ignore */ }
+    let customersJson = typeof readDataJSON === 'function' ? (readDataJSON('customers.json') || []) : [];
     // remove any entries that match any of the provided ids using tolerant matching
     const filtered = customersJson.filter(c => {
       try {
@@ -1190,7 +1122,7 @@ app.post('/api/customers/bulk-delete', (req, res) => {
       return true;
     });
     if (filtered.length !== customersJson.length) {
-      writeDataJSON('customers.json', filtered);
+      try { if (typeof writeDataJSON === 'function') writeDataJSON('customers.json', filtered); } catch (e) { console.warn('Failed to write customers.json after bulk delete', e?.message || e); }
     }
   } catch (e) { console.warn('Failed to update customers.json during bulk delete', e?.message || e); }
   appendAudit('bulk_delete_customers', ids, req.ip || req.headers['x-forwarded-for'] || 'server');
@@ -1198,17 +1130,27 @@ app.post('/api/customers/bulk-delete', (req, res) => {
 });
 
 // Products JSON endpoints (products are stored in Excel 'Products' sheet and optionally data/products.json)
-app.get('/api/products/json', (req, res) => {
-  const products = readDataJSON('products.json') || [];
-  res.json({ products });
+app.get('/api/products/json', async (req, res) => {
+  try {
+    const products = await Product.find({}).lean();
+    return res.json({ products });
+  } catch (err) {
+    console.warn('Failed to read products from DB, falling back to file', err?.message || err);
+    const products = typeof readDataJSON === 'function' ? (readDataJSON('products.json') || []) : [];
+    return res.json({ products });
+  }
 });
 
 // Public products API used by frontend adapter
-app.get('/api/products', (req, res) => {
+app.get('/api/products', async (req, res) => {
   try {
-    // Prefer JSON-backed store for performance
-    const productsJson = readDataJSON('products.json');
-    if (Array.isArray(productsJson) && productsJson.length) return res.json({ products: productsJson });
+    // Prefer DB-backed store for performance
+    try {
+      const prods = await Product.find({}).lean();
+      if (Array.isArray(prods) && prods.length) return res.json({ products: prods });
+    } catch (e) {
+      // fallthrough to file-backed/excel fallback
+    }
 
     // Fallback: read Excel 'Products' sheet and map to objects
     const wb = loadWorkbook();
@@ -1236,19 +1178,21 @@ app.get('/api/products', (req, res) => {
 });
 
 // Admin-only: replace products (body: { products: [...] })
-app.put('/api/products', requireAdminAuth, (req, res) => {
+app.put('/api/products', requireAdminAuth, async (req, res) => {
   try {
     const incoming = req.body && Array.isArray(req.body.products) ? req.body.products : (Array.isArray(req.body) ? req.body : null);
     if (!Array.isArray(incoming)) return res.status(400).json({ error: 'products array required' });
 
-    // write JSON store first
+    // Write to DB: for simplicity replace all products with incoming set (could be optimized)
     try {
-      writeDataJSON('products.json', incoming);
+      await Product.deleteMany({});
+      const docs = incoming.map(p => ({ name: p.name || '', description: p.description || '', price: Number(p.price || 0), images: p.images || [], sizes: p.sizes || [], colors: p.colors || [], stock: Number(p.stock || 0) }));
+      await Product.insertMany(docs);
     } catch (e) {
-      console.warn('Failed to write products.json', e?.message || e);
+      console.warn('Failed to update products in DB', e?.message || e);
     }
 
-    // Also try to update Excel 'Products' sheet: create header if missing
+    // Also try to update Excel 'Products' sheet
     try {
       const wb = loadWorkbook();
       const header = ['Product ID','Product Name','Category','Price','Stock','Description'];
@@ -1270,31 +1214,31 @@ app.put('/api/products', requireAdminAuth, (req, res) => {
   }
 });
 
-app.post('/api/products/bulk-delete', (req, res) => {
+app.post('/api/products/bulk-delete', requireAdminAuth, async (req, res) => {
   const ids = req.body && Array.isArray(req.body.ids) ? req.body.ids.map(String) : [];
   if (!ids.length) return res.status(400).json({ error: 'No ids' });
-  // update products.json
   try {
-    let productsJson = readDataJSON('products.json') || [];
-    productsJson = productsJson.filter(p => !ids.includes(String(p.id)));
-    writeDataJSON('products.json', productsJson);
-  } catch (e) {}
-  // update Excel sheet as well
-  try {
-    const wb = loadWorkbook();
-    const wsProducts = wb.Sheets['Products'];
-    const products = XLSX.utils.sheet_to_json(wsProducts, { header: 1 });
-    const [header, ...rows] = products;
-    const remaining = rows.filter(r => !ids.includes(String(r[0])));
-    wb.Sheets['Products'] = XLSX.utils.aoa_to_sheet([header, ...remaining]);
-    XLSX.writeFile(wb, FILE);
-  } catch (e) {}
-  appendAudit('bulk_delete_products', ids, req.ip || req.headers['x-forwarded-for'] || 'server');
-  res.json({ success: true });
+    // remove from DB by _id if possible
+    try { await Product.deleteMany({ _id: { $in: ids } }); } catch (e) { /* ignore */ }
+    // update Excel sheet as well
+    try {
+      const wb = loadWorkbook();
+      const wsProducts = wb.Sheets['Products'];
+      const products = XLSX.utils.sheet_to_json(wsProducts, { header: 1 });
+      const [header, ...rows] = products;
+      const remaining = rows.filter(r => !ids.includes(String(r[0])));
+      wb.Sheets['Products'] = XLSX.utils.aoa_to_sheet([header, ...remaining]);
+      XLSX.writeFile(wb, FILE);
+    } catch (e) { /* ignore */ }
+    appendAudit('bulk_delete_products', ids, req.ip || req.headers['x-forwarded-for'] || 'server');
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ error: e && e.message ? e.message : 'internal' });
+  }
 });
 
 // Delete customer by Customer ID
-app.delete('/api/customer/:id', (req, res) => {
+app.delete('/api/customer/:id', async (req, res) => {
   const id = req.params.id;
   // Try to delete from both stores (workbook and JSON). Return success if deleted from either.
   let removedFromWorkbook = false;
