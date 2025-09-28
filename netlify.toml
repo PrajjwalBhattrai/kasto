@@ -3,10 +3,19 @@
   publish = "dist"
 
 [dev]
-  # If you want Netlify Dev behavior, configure ports here
-  # Start the backend server for local development; run `netlify dev` to proxy
+  # Run your backend locally for testing
   command = "npm run start:server"
+  port = 3001
+  targetPort = 5173
 
+# Redirect API requests to your backend on Render
+[[redirects]]
+  from = "/api/*"
+  to = "https://kastokool-backend.onrender.com/:splat"
+  status = 200
+  force = true
+
+# Catch-all for SPA routes (React Router)
 [[redirects]]
   from = "/*"
   to = "/index.html"

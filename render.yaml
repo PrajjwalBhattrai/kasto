@@ -1,0 +1,18 @@
+# Render service manifest for Kastokool backend
+# Note: Do NOT include secrets in this file. Set env vars in the Render dashboard.
+services:
+  - type: web
+    name: kastokool-backend
+    env: node
+    plan: free
+    branch: main
+    buildCommand: "npm install --production"
+    startCommand: "npm run start"
+    # Port Render sets is available via PORT env var; server.js already reads process.env.PORT
+    envVars:
+      - key: FRONTEND_ORIGIN
+        value: "https://your-frontend.netlify.app" # replace with your Netlify site URL
+      - key: NODE_ENV
+        value: "production"
+    healthCheckPath: "/api/health"
+    autoDeploy: true
