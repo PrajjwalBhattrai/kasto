@@ -202,6 +202,7 @@ export const AdminPage = () => {
   // Settings and submissions state
   const [settings, setSettings] = useState<any>({});
   const [submissions, setSubmissions] = useState<any[]>([]);
+  const [submissionsSearch, setSubmissionsSearch] = useState('');
   const [settingsLoading, setSettingsLoading] = useState(false);
 
   // Load settings and submissions from server
@@ -737,23 +738,37 @@ export const AdminPage = () => {
                     accept="image/*"
                     multiple
                     onChange={async (e) => {
-                      const files = Array.from(e.target.files || []);
-                      if (files.length === 0) return;
+                      // React synthetic events are pooled; capture target before awaiting
+                      const inputEl = e.currentTarget as HTMLInputElement | null;
+                      const fileList = e.currentTarget?.files; // use currentTarget (guaranteed for input)
+                      const files = Array.from(fileList || []);
+                      if (!files.length) return;
                       const urls: string[] = [];
                       for (const f of files) {
                         try {
                           const fd = new FormData();
                           fd.append('file', f);
                           const res = await authFetch(`${API_BASE}/api/data/upload`, { method: 'POST', body: fd });
-                          const json = await res.json();
+                          const json = await res.json().catch(() => ({}));
                           if (json?.url) urls.push(normalizeImageUrl(json.url));
                         } catch (err) {
-                          // ignore
+                          // ignore individual upload errors
                         }
                       }
-                      if (urls.length) setFormData(prev => ({ ...prev, images: ([...String(prev.images).split(',').map(s => normalizeImageUrl(s)).filter(Boolean), ...urls]).join(', ') }));
-                      // reset input
-                      e.currentTarget.value = '';
+                      if (urls.length) {
+                        setFormData(prev => ({
+                          ...prev,
+                          images: ([
+                            ...String(prev.images)
+                              .split(',')
+                              .map(s => normalizeImageUrl(s))
+                              .filter(Boolean),
+                            ...urls
+                          ]).join(', ')
+                        }));
+                      }
+                      // Reset the input value so the same file can be re-selected; guard if unmounted
+                      if (inputEl) inputEl.value = '';
                     }}
                     className="w-full text-sm text-gray-600 mb-2"
                   />
@@ -991,10 +1006,20 @@ export const AdminPage = () => {
               <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6 }} className="bg-white rounded-lg shadow-md p-6">
                 <h3 className="text-xl font-bold mb-4">Contact Form Submissions</h3>
                 <div className="mb-4">
-                  <input type="text" placeholder="Search submissions..." onChange={e => { const q = e.target.value.toLowerCase(); setSubmissions(prev => prev.filter(s => JSON.stringify(s).toLowerCase().includes(q))); }} className="w-full p-3 border rounded-lg" />
+                  <input
+                    type="text"
+                    placeholder="Search submissions..."
+                    value={submissionsSearch}
+                    onChange={e => setSubmissionsSearch(e.target.value)}
+                    className="w-full p-3 border rounded-lg"
+                  />
                 </div>
                 <div className="space-y-3">
-                  {submissions.map((s, idx) => (
+                  {submissions.filter(s => {
+                    if (!submissionsSearch) return true;
+                    const q = submissionsSearch.toLowerCase();
+                    try { return JSON.stringify(s).toLowerCase().includes(q); } catch { return false; }
+                  }).map((s, idx) => (
                     <div key={s.id || `${s.email}::${s.timestamp}` || idx} className="p-4 border rounded">
                       <div className="flex justify-between items-center">
                         <div>
@@ -1210,10 +1235,24 @@ export const AdminPage = () => {
                             try {
                               const headers: any = { 'Content-Type': 'application/json' };
                               if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
-                              const res = await authFetch(`${API_BASE}/api/users`, { method: 'POST', headers: { ...headers, ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}) }, body: JSON.stringify({ name: name.trim(), email: email.trim(), password, phone: phone || '' }) });
+                              const payload = {
+                                name: name.trim(),
+                                email: email.trim(),
+                                password,
+                                phone: phone || '',
+                                role: 'admin'
+                              };
+                              console.debug('Create admin request', { url: `${API_BASE}/api/users`, headers, payload });
+                              const res = await authFetch(`${API_BASE}/api/users`, {
+                                method: 'POST',
+                                headers: { ...headers, ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}) },
+                                body: JSON.stringify(payload)
+                              });
+                              let j = {};
+                              try { j = await res.json(); } catch (e) {}
+                              console.debug('Create admin response', { status: res.status, ok: res.ok, body: j });
                               if (!res.ok) {
-                                const j = await res.json().catch(() => ({}));
-                                setAdminMessage(j?.error || 'Create failed');
+                                setAdminMessage((typeof j === 'object' && j !== null && 'error' in j) ? (j as any).error : 'Create failed');
                                 return;
                               }
                               setShowCreateAdmin(false);
@@ -1365,7 +1404,9 @@ export const AdminPage = () => {
                             });
                           }}
                           className="px-3 py-2 bg-red-500 text-white rounded text-sm"
-                        >Delete Selected</button>
+                        >
+                          Delete Selected
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1382,7 +1423,7 @@ export const AdminPage = () => {
                       className="bg-white rounded-lg shadow-md overflow-hidden relative"
                     >
                       {/* Debug: log raw stored image URL in development to help trace broken assets */}
-                      {process.env.NODE_ENV !== 'production' && (() => { console.debug('Admin product image', product.id, product.images?.[0]); return null; })()}
+                      {import.meta.env.MODE !== 'production' && (() => { console.debug('Admin product image', product.id, product.images?.[0]); return null; })()}
                       <img
                         src={resolveImagePath(product.images?.[0] ?? (product as any).image ?? '/assets/placeholder-product.jpg')}
                         alt={product.name || 'Product'}

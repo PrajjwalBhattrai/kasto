@@ -156,7 +156,9 @@ function dataPath(filename) {
 function readJSON(filename) {
   const p = dataPath(filename);
   if (!fs.existsSync(p)) return null;
-  return JSON.parse(fs.readFileSync(p, 'utf8'));
+  const content = fs.readFileSync(p, 'utf8');
+  if (!content.trim()) return null;
+  return JSON.parse(content);
 }
 
 // Write helper

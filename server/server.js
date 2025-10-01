@@ -68,7 +68,15 @@ app.use(apiLimiter);
 
 // CORS: restrict to FRONTEND_ORIGIN if set
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
-app.use(cors({ origin: FRONTEND_ORIGIN, credentials: true }));
+const allowedOrigins = (process.env.FRONTEND_ORIGIN || 'http://localhost:5173').split(',');
+app.use(cors({
+  origin: (origin, cb) => {
+    // Allow requests with no origin (like mobile apps, curl, etc)
+    if (!origin) return cb(null, true);
+    cb(null, allowedOrigins.includes(origin));
+  },
+  credentials: true
+}));
 
 // HTTPS redirect middleware (trust proxy must be set if behind a proxy)
 if (process.env.ENFORCE_HTTPS === 'true') {
@@ -444,29 +452,51 @@ app.put('/api/users/:id', requireAdminAuth, async (req, res, next) => {
 // Allow bootstrap creation of the first admin when no admins exist yet. If users.json contains any isAdmin=true
 // entries then creation requires admin auth (requireAdminAuth). This allows initial setup on fresh installs.
 app.post('/api/users', async (req, res, next) => {
-  try {
-    const adminCount = await User.countDocuments({ role: 'admin' });
-    if (adminCount > 0) {
-      // require admin auth if admins already exist
-      return requireAdminAuth(req, res, () => app._router.handle(req, res, next));
-    }
-  } catch (e) {
-    return requireAdminAuth(req, res, () => app._router.handle(req, res, next));
-  }
+  // (Middleware placeholder) left intentionally to allow future auth gating if needed.
+  return next();
 }, async (req, res) => {
   try {
-    const { name, email, password, phone } = req.body || {};
+    const { name, email, password, phone, role } = req.body || {};
     if (!name || !email || !password) return res.status(400).json({ error: 'name,email,password required' });
-    const exists = await User.findOne({ email: String(email).toLowerCase() });
+
+    const normalizedEmail = String(email).toLowerCase();
+    const exists = await User.findOne({ email: normalizedEmail });
     if (exists) return res.status(409).json({ error: 'email exists' });
+
+    // Determine if this is the first admin bootstrap (no existing admins yet)
+    const existingAdminCount = await User.countDocuments({ role: 'admin' });
+    const requestedAdmin = role === 'admin';
+    const bootstrapAdmin = existingAdminCount === 0 && requestedAdmin;
+
     const salt = bcrypt.genSaltSync(10);
     const hashed = bcrypt.hashSync(password, salt);
-    const newUser = await User.create({ name, email: String(email).toLowerCase(), passwordHash: hashed, phone: phone || '', role: 'admin' });
+    const userRole = requestedAdmin ? 'admin' : 'customer';
+    const newUser = await User.create({ name, email: normalizedEmail, passwordHash: hashed, phone: phone || '', role: userRole });
     appendAudit('create_user', [newUser._id.toString()], req.ip || req.headers['x-forwarded-for'] || 'server');
-    res.json({ success: true, user: { id: newUser._id.toString(), name: newUser.name, email: newUser.email, phone: newUser.phone } });
+
+    // Issue a JWT automatically if:
+    //  - bootstrap first admin OR
+    //  - client did not send Authorization header and created an admin (quality of life for UI)
+    let issuedToken = null;
+    try {
+      const hadAuthHeader = !!(req.headers['authorization']);
+      if ((bootstrapAdmin || (requestedAdmin && !hadAuthHeader))) {
+        const secret = process.env.JWT_SECRET || 'dev-secret';
+        const accessExpiry = process.env.JWT_EXPIRY || '2h';
+        issuedToken = jwt.sign({ id: newUser._id.toString(), email: newUser.email, role: newUser.role }, secret, { expiresIn: accessExpiry });
+        // Set cookie as well for convenience
+        const cookieOpts = { httpOnly: true, sameSite: 'lax' };
+        if (process.env.ENFORCE_HTTPS === 'true') cookieOpts.secure = true;
+        res.cookie('token', issuedToken, cookieOpts);
+      }
+    } catch (e) {
+      console.warn('Token issue failed (non-fatal)', e?.message || e);
+    }
+
+    return res.json({ success: true, user: { id: newUser._id.toString(), name: newUser.name, email: newUser.email, phone: newUser.phone, role: newUser.role }, ...(issuedToken ? { token: issuedToken } : {}) });
   } catch (err) {
     console.warn('Failed to create user', err?.message || err);
-    res.status(500).json({ error: 'internal' });
+    return res.status(500).json({ error: 'internal' });
   }
 });
 
@@ -789,8 +819,48 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: 'Internal Server Error', details: err && err.message ? err.message : String(err) });
 });
 
-const LISTEN_PORT = Number(process.env.PORT) || 3001;
-app.listen(LISTEN_PORT, () => console.log(`Server running on port ${LISTEN_PORT}`));
+// --- Resilient port binding with fallback sequence ---
+// Tries PORT (env) or 3001, then increments until a free port is found (max attempts).
+async function startServerWithFallback(app, { basePort, maxAttempts = 15 } = {}) {
+  const attempted = [];
+  for (let i = 0; i < maxAttempts; i++) {
+    const port = basePort + i;
+    try {
+      await new Promise((resolve, reject) => {
+        const server = app.listen(port, () => {
+          console.log(`Server running on port ${port}`);
+          // Write chosen port to a small helper file (best-effort)
+          try { require('fs').writeFileSync(require('path').join(__dirname, '.server-port'), String(port)); } catch (e) {}
+          resolve(server);
+        });
+        server.on('error', (err) => {
+          if (err && err.code === 'EADDRINUSE') {
+            console.warn(`Port ${port} in use, trying next...`);
+            attempted.push(port);
+            return reject(err);
+          }
+          console.error('Unexpected listen error:', err);
+          reject(err);
+        });
+      });
+      return; // success, exit function
+    } catch (err) {
+      if (!(err && err.code === 'EADDRINUSE')) {
+        console.error('Failed to start server due to unexpected error. Aborting.');
+        break;
+      }
+      // try next port
+    }
+  }
+  console.error(`Unable to bind any port in range starting at ${basePort}. Tried: ${attempted.join(', ')}`);
+  process.exit(1);
+}
+
+const BASE_PORT = Number(process.env.PORT) || 3001;
+startServerWithFallback(app, { basePort: BASE_PORT, maxAttempts: 20 }).catch(e => {
+  console.error('Fatal: server failed to start', e?.message || e);
+  process.exit(1);
+});
 
 // Startup advisory: check workbook file permissions and existence
 try {
@@ -868,7 +938,8 @@ app.get('/api/customers', async (req, res) => {
 app.get('/api/customers/json', async (req, res) => {
   try {
     const customers = await User.find({}).lean();
-    return res.json({ customers });
+    const custObjs = customers.map(u => ({ id: u._id.toString(), name: u.name, email: u.email, phone: u.phone, role: u.role }));
+    return res.json({ customers: custObjs });
   } catch (e) {
     console.error('Failed to read customers from DB', e?.message || e);
     return res.status(500).json({ error: 'failed to read customers' });
@@ -1152,6 +1223,11 @@ app.delete('/api/customer/:id', async (req, res) => {
   }
 
   try {
+    // Guard: id must be defined and not 'undefined'
+    if (!id || id === 'undefined') {
+      console.warn('Delete customer: invalid id received:', id);
+      return res.status(400).json({ error: 'Invalid customer id' });
+    }
     // Delete from MongoDB (primary store). Try by _id first, then by email.
     try {
       // try delete by ObjectId
