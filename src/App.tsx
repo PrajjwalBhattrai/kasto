@@ -108,7 +108,7 @@ function App() {
     // is served from a subpath (e.g., example.com/app/)
     const base = (import.meta as any).env?.BASE_URL || '/';
     return (
-      <Router basename={base} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <Router basename={base}>
         <AppContent />
       </Router>
     );

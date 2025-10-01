@@ -188,21 +188,10 @@ const { body, validationResult } = require('express-validator');
 
 // dataApi mount moved below after CSRF middleware so we can protect mutating routes
 
-// Simple file-based user store for demo purposes
-const DATA_DIR = path.resolve(__dirname, '..', 'data');
-const USERS_FILE = dataPath('users.json');
-function dataPath(filename) {
-  return path.join(DATA_DIR, filename);
-}
-function readDataJSON(filename) {
-  const p = dataPath(filename);
-  if (!fs.existsSync(p)) return null;
-  return JSON.parse(fs.readFileSync(p, 'utf8'));
-}
-function writeDataJSON(filename, obj) {
-  const p = dataPath(filename);
-  fs.writeFileSync(p, JSON.stringify(obj, null, 2));
-}
+// Data directory and legacy JSON helpers were removed during migration -
+// persistence is now handled by MongoDB (Mongoose). Workbook mirroring
+// remains optional for admin/export workflows but is not used as source
+// of truth for reads/writes.
 
 // Append an audit entry to data/audit.json
 function appendAudit(action, ids, user) {
@@ -754,63 +743,21 @@ app.post('/api/order', async (req, res) => {
     console.log('Received order:', order);
     console.log('Received customer:', customer);
     console.log('Received productUpdates:', productUpdates);
-    const wb = loadWorkbook();
 
-  // Ensure order object and id exist (generate server-side if frontend didn't provide one)
-  if (!order || typeof order !== 'object') {
-    order = {};
-    req.body.order = order;
-  }
-  if (!order.id) {
-    order.id = 'ORD' + Date.now().toString();
-    console.log('Generated order id server-side:', order.id);
-  }
-
-  // Add order to Excel: we store a human-readable summary of products in one column
-  const wsOrders = wb.Sheets['Orders'];
-  const orders = XLSX.utils.sheet_to_json(wsOrders, { header: 1 });
-  const productsSummary = (order.products || []).map(p => `${p.name} x${p.qty} @${p.price}`).join(' | ');
-  const qtySum = (order.products || []).reduce((s, p) => s + (Number(p.qty) || 0), 0);
-  const priceSum = order.total ?? (order.products || []).reduce((s, p) => s + (Number(p.subtotal) || 0), 0);
-  orders.push([
-    order.id,
-    order.customerName,
-    order.email,
-    order.phone,
-    productsSummary,
-    '', // size column left blank when multiple products
-    qtySum,
-    priceSum,
-    order.paymentStatus || order.status || 'new',
-    order.deliveryAddress || '',
-    order.date || new Date().toISOString()
-  ]);
-  wb.Sheets['Orders'] = XLSX.utils.aoa_to_sheet(orders);
-
-  // Add/update customer
-  const wsCustomers = wb.Sheets['Customers'];
-  const customers = XLSX.utils.sheet_to_json(wsCustomers, { header: 1 });
-  if (!customers.some(row => row[2] === customer.email)) {
-    customers.push([customer.id, customer.name, customer.email, customer.phone, customer.address, customer.dateJoined]);
-    wb.Sheets['Customers'] = XLSX.utils.aoa_to_sheet(customers);
-  }
-
-  // Update product stock
-  const wsProducts = wb.Sheets['Products'];
-  const products = XLSX.utils.sheet_to_json(wsProducts, { header: 1 });
-  for (const update of productUpdates) {
-    const idx = products.findIndex(row => row[0] === update.productId);
-    if (idx > 0) products[idx][4] = update.newStock;
-  }
-  wb.Sheets['Products'] = XLSX.utils.aoa_to_sheet(products);
-
-    try { XLSX.writeFile(wb, FILE); } catch (e) { console.warn('Failed writing workbook during order', e?.message || e); }
-    console.log('Order and customer saved to', FILE);
+    // Ensure order object and id exist (generate server-side if frontend didn't provide one)
+    if (!order || typeof order !== 'object') {
+      order = {};
+      req.body.order = order;
+    }
+    if (!order.id) {
+      order.id = 'ORD' + Date.now().toString();
+      console.log('Generated order id server-side:', order.id);
+    }
 
     // Persist order in MongoDB
     try {
       const customerId = customer && customer.id ? customer.id : null;
-      const orderDoc = await Order.create({ customerId: customerId ? customerId : null, items: (order.products || []).map(p => ({ productId: p.id || p.productId, quantity: Number(p.qty || p.quantity || 1), size: p.size, color: p.color })), total: Number(order.total || priceSum || 0), status: order.paymentStatus || order.status || 'new' });
+      const orderDoc = await Order.create({ customerId: customerId ? customerId : null, items: (order.products || []).map(p => ({ productId: p.id || p.productId, quantity: Number(p.qty || p.quantity || 1), size: p.size, color: p.color })), total: Number(order.total || 0), status: order.paymentStatus || order.status || 'new' });
       // update product stocks in DB if productUpdates provided
       if (Array.isArray(productUpdates) && productUpdates.length) {
         for (const upd of productUpdates) {
@@ -826,7 +773,7 @@ app.post('/api/order', async (req, res) => {
     } catch (e) {
       console.warn('Failed to persist order to DB', e?.message || e);
       appendAudit('create_order', [order.id], req.ip || req.headers['x-forwarded-for'] || 'server');
-      return res.json({ success: true, orderId: order.id });
+      return res.status(500).json({ error: 'Failed to persist order to DB', details: e?.message || e });
     }
   } catch (err) {
     console.error('POST /api/order error', err);
@@ -900,9 +847,8 @@ app.get('/api/orders/json', async (req, res) => {
     const orders = await Order.find({}).lean();
     return res.json({ orders });
   } catch (err) {
-    console.warn('Failed to read orders from DB', err?.message || err);
-    const orders = readDataJSON ? (readDataJSON('orders.json') || []) : [];
-    return res.json({ orders });
+    console.error('Failed to read orders from DB', err?.message || err);
+    return res.status(500).json({ error: 'failed to read orders' });
   }
 });
 
@@ -913,13 +859,8 @@ app.get('/api/customers', async (req, res) => {
     const custObjs = customers.map(u => ({ id: u._id.toString(), name: u.name, email: u.email, phone: u.phone, role: u.role }));
     return res.json({ customers: custObjs });
   } catch (e) {
-    console.warn('Failed to read customers from DB, falling back to workbook/file', e?.message || e);
-    const wb = loadWorkbook();
-    const wsCustomers = wb.Sheets['Customers'];
-    const customers = XLSX.utils.sheet_to_json(wsCustomers, { header: 1 });
-    const [header, ...rows] = customers;
-    const custObjs = rows.map(row => { const obj = {}; header.forEach((key, i) => { obj[key] = row[i]; }); return obj; });
-    return res.json({ customers: custObjs });
+    console.error('Failed to read customers from DB', e?.message || e);
+    return res.status(500).json({ error: 'failed to read customers' });
   }
 });
 
@@ -929,9 +870,8 @@ app.get('/api/customers/json', async (req, res) => {
     const customers = await User.find({}).lean();
     return res.json({ customers });
   } catch (e) {
-    console.warn('Failed to read customers from DB, falling back to file', e?.message || e);
-    const customers = typeof readDataJSON === 'function' ? (readDataJSON('customers.json') || []) : [];
-    return res.json({ customers });
+    console.error('Failed to read customers from DB', e?.message || e);
+    return res.status(500).json({ error: 'failed to read customers' });
   }
 });
 
@@ -968,7 +908,8 @@ app.put('/api/order/:id', async (req, res) => {
 app.delete('/api/order/:id', async (req, res) => {
   const id = req.params.id;
   try {
-    try { await Order.findByIdAndDelete(id); } catch (e) { /* ignore DB errors */ }
+    // Delete from DB (primary store)
+    try { await Order.findByIdAndDelete(id); } catch (e) { console.warn('DB order delete failed', e?.message || e); }
     const wb = loadWorkbook();
     const wsOrders = wb.Sheets['Orders'];
     const orders = XLSX.utils.sheet_to_json(wsOrders, { header: 1 });
@@ -1056,17 +997,8 @@ app.post('/api/orders/bulk-delete', async (req, res) => {
   const remaining = rows.filter(r => !ids.includes(String(r[0])));
   wb.Sheets['Orders'] = XLSX.utils.aoa_to_sheet([header, ...remaining]);
   XLSX.writeFile(wb, FILE);
-  // update orders.json too
-  try {
-    // also remove from MongoDB orders collection
-    try { await Order.deleteMany({ _id: { $in: ids } }); } catch (e) { /* ignore */ }
-    // fallback: update orders.json if present
-    try {
-      let ordersJson = typeof readDataJSON === 'function' ? (readDataJSON('orders.json') || []) : [];
-      ordersJson = ordersJson.filter(o => !ids.includes(String(o.orderId || o.id)));
-      if (typeof writeDataJSON === 'function') writeDataJSON('orders.json', ordersJson);
-    } catch (e) { /* ignore */ }
-  } catch (e) { }
+  // remove from MongoDB orders collection (primary store)
+  try { await Order.deleteMany({ _id: { $in: ids } }); } catch (e) { console.warn('Failed to delete orders from DB', e?.message || e); }
   appendAudit('bulk_delete_orders', ids, req.ip || req.headers['x-forwarded-for'] || 'server');
   res.json({ success: true });
 });
@@ -1105,25 +1037,7 @@ app.post('/api/customers/bulk-delete', async (req, res) => {
 
   try {
     // also try to delete users in MongoDB by _id or email
-    try { await User.deleteMany({ _id: { $in: ids } }); } catch (e) { /* ignore */ }
-    let customersJson = typeof readDataJSON === 'function' ? (readDataJSON('customers.json') || []) : [];
-    // remove any entries that match any of the provided ids using tolerant matching
-    const filtered = customersJson.filter(c => {
-      try {
-        for (const id of ids) {
-          if (String(c.id) === String(id)) return false;
-          if (String(c['Customer ID'] || '') === String(id)) return false;
-          if (c.email && String(c.email).toLowerCase() === String(id).toLowerCase()) return false;
-          const a = Number(String(c.id));
-          const b = Number(String(id));
-          if (!Number.isNaN(a) && !Number.isNaN(b) && a === b) return false;
-        }
-      } catch (e) {}
-      return true;
-    });
-    if (filtered.length !== customersJson.length) {
-      try { if (typeof writeDataJSON === 'function') writeDataJSON('customers.json', filtered); } catch (e) { console.warn('Failed to write customers.json after bulk delete', e?.message || e); }
-    }
+    try { await User.deleteMany({ _id: { $in: ids } }); } catch (e) { console.warn('Failed to delete users from DB', e?.message || e); }
   } catch (e) { console.warn('Failed to update customers.json during bulk delete', e?.message || e); }
   appendAudit('bulk_delete_customers', ids, req.ip || req.headers['x-forwarded-for'] || 'server');
   res.json({ success: true });
@@ -1135,9 +1049,8 @@ app.get('/api/products/json', async (req, res) => {
     const products = await Product.find({}).lean();
     return res.json({ products });
   } catch (err) {
-    console.warn('Failed to read products from DB, falling back to file', err?.message || err);
-    const products = typeof readDataJSON === 'function' ? (readDataJSON('products.json') || []) : [];
-    return res.json({ products });
+    console.error('Failed to read products from DB', err?.message || err);
+    return res.status(500).json({ error: 'failed to read products' });
   }
 });
 
@@ -1145,32 +1058,8 @@ app.get('/api/products/json', async (req, res) => {
 app.get('/api/products', async (req, res) => {
   try {
     // Prefer DB-backed store for performance
-    try {
-      const prods = await Product.find({}).lean();
-      if (Array.isArray(prods) && prods.length) return res.json({ products: prods });
-    } catch (e) {
-      // fallthrough to file-backed/excel fallback
-    }
-
-    // Fallback: read Excel 'Products' sheet and map to objects
-    const wb = loadWorkbook();
-    const ws = wb.Sheets['Products'];
-    const rows = XLSX.utils.sheet_to_json(ws, { header: 1 });
-    const [header, ...dataRows] = rows;
-    const objs = dataRows.map(r => {
-      const obj = {};
-      header.forEach((h, i) => { obj[String(h).trim()] = r[i]; });
-      // normalize expected fields
-      return {
-        id: obj['Product ID'] || obj['id'] || obj['ProductId'] || String(obj['Product ID'] || '') ,
-        name: obj['Product Name'] || obj['Product'] || obj['name'] || '',
-        category: obj['Category'] || obj['category'] || '',
-        price: Number(obj['Price'] || obj['price'] || 0),
-        stock: Number(obj['Stock'] || obj['stock'] || 0),
-        description: obj['Description'] || obj['description'] || ''
-      };
-    });
-    return res.json({ products: objs });
+    const prods = await Product.find({}).lean();
+    return res.json({ products: prods });
   } catch (e) {
     console.warn('Failed to read products for /api/products', e?.message || e);
     return res.json({ products: [] });
@@ -1219,7 +1108,7 @@ app.post('/api/products/bulk-delete', requireAdminAuth, async (req, res) => {
   if (!ids.length) return res.status(400).json({ error: 'No ids' });
   try {
     // remove from DB by _id if possible
-    try { await Product.deleteMany({ _id: { $in: ids } }); } catch (e) { /* ignore */ }
+    try { await Product.deleteMany({ _id: { $in: ids } }); } catch (e) { console.warn('Failed to delete products from DB', e?.message || e); }
     // update Excel sheet as well
     try {
       const wb = loadWorkbook();
@@ -1242,7 +1131,7 @@ app.delete('/api/customer/:id', async (req, res) => {
   const id = req.params.id;
   // Try to delete from both stores (workbook and JSON). Return success if deleted from either.
   let removedFromWorkbook = false;
-  let removedFromJson = false;
+  let removedFromDb = false;
   try {
     const wb = loadWorkbook();
     const wsCustomers = wb.Sheets['Customers'];
@@ -1263,37 +1152,33 @@ app.delete('/api/customer/:id', async (req, res) => {
   }
 
   try {
-    let customersJson = readDataJSON('customers.json') || [];
-    const before = customersJson.length;
-    // find by multiple possible fields: id, Customer ID, email (case-insensitive), numeric equality
-    let removedReason = null;
-    const idxJson = customersJson.findIndex(c => {
-      try {
-        if (String(c.id) === String(id)) { removedReason = 'id'; return true; }
-        if (String(c['Customer ID'] || '') === String(id)) { removedReason = 'Customer ID'; return true; }
-        if (c.email && String(c.email).toLowerCase() === String(id).toLowerCase()) { removedReason = 'email'; return true; }
-        // numeric compare if both parse as numbers
-        const a = Number(String(c.id));
-        const b = Number(String(id));
-        if (!Number.isNaN(a) && !Number.isNaN(b) && a === b) { removedReason = 'numeric id'; return true; }
-      } catch (e) {}
-      return false;
-    });
-    if (idxJson !== -1) {
-      const removed = customersJson.splice(idxJson, 1);
-      try { writeDataJSON('customers.json', customersJson); } catch (e) { console.warn('Failed to write customers.json after delete', e?.message || e); }
-      removedFromJson = true;
-      console.log('Deleted customer from customers.json:', id, 'matched by', removedReason, 'removedEntry=', removed[0]);
-    } else {
-      console.log('Customer delete: not found in customers.json for id=', id);
+    // Delete from MongoDB (primary store). Try by _id first, then by email.
+    try {
+      // try delete by ObjectId
+      const byId = await User.findByIdAndDelete(id);
+      if (byId) {
+        removedFromDb = true;
+        console.log('Deleted customer from DB by id:', id);
+      } else {
+        // try by email (case-insensitive)
+        const maybe = await User.findOneAndDelete({ email: String(id).toLowerCase() });
+        if (maybe) {
+          removedFromDb = true;
+          console.log('Deleted customer from DB by email:', id);
+        } else {
+          console.log('Customer delete: not found in DB for id/email=', id);
+        }
+      }
+    } catch (e) {
+      console.warn('Failed to delete customer from DB', e?.message || e);
     }
   } catch (e) {
     console.warn('Failed to delete customer from customers.json', e?.message || e);
   }
 
-  if (removedFromWorkbook || removedFromJson) {
+  if (removedFromWorkbook || removedFromDb) {
     appendAudit('delete_customer', [id], req.ip || req.headers['x-forwarded-for'] || 'server');
-    return res.json({ success: true, removedFromWorkbook, removedFromJson });
+    return res.json({ success: true, removedFromWorkbook, removedFromDb });
   }
 
   return res.status(404).json({ error: 'Customer not found' });

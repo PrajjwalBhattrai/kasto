@@ -2,11 +2,12 @@ const mongoose = require('mongoose');
 const Schema = mongoose.Schema;
 
 const OrderItemSchema = new Schema({
-  productId: { type: Schema.Types.ObjectId, ref: 'Product', required: true },
+  // productId can be an ObjectId reference to Product or a manual string id for legacy/manual orders
+  productId: { type: Schema.Types.Mixed, ref: 'Product', required: false },
   quantity: { type: Number, default: 1 },
   size: { type: String },
   color: { type: String }
-}, { _id: false });
+}, { _id: false }); // Accept ObjectId or string
 
 const OrderSchema = new Schema({
   customerId: { type: Schema.Types.ObjectId, ref: 'User', required: false },
