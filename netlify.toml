@@ -5,7 +5,7 @@
 
 [[redirects]]
   from = "/api/*"
-  to = "https://kastokool-backend.onrender.com/:splat"
+  to = "https://irradiative-kyson-deciduate.ngrok-free.dev/:splat"
   status = 200
   force = true
 
