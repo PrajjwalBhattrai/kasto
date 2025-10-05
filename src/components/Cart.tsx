@@ -5,7 +5,6 @@ import { X, Plus, Minus, ShoppingBag } from 'lucide-react';
 import { useCartStore } from '../store/cartStore';
 import { getProductById } from '../data/mockProducts';
 import resolveImagePath from '../utils/resolveImagePath';
-import { isUserLoggedIn } from '../utils/auth';
 
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -18,32 +17,14 @@ const Cart: React.FC = () => {
   const getTotalPrice = useCartStore((s) => s.getTotalPrice);
 
   const [showThankYou, setShowThankYou] = useState(false);
-  const [isCheckingAuth, setIsCheckingAuth] = useState(false);
 
   const formatPrice = (price: number) => `NPR ${price.toLocaleString()}`;
   const navigate = useNavigate();
-  const handleCheckout = async () => {
-    if (items.length === 0 || isCheckingAuth) return;
-    
-    setIsCheckingAuth(true);
-    try {
-      // Check if user is logged in
-      const loggedIn = await isUserLoggedIn();
-      
-      if (!loggedIn) {
-        // Close cart sidebar and redirect to login
-        toggleCart();
-        // Navigate to login with redirect parameter to come back to checkout after login
-        navigate('/login?redirect=/checkout');
-        return;
-      }
-      
-      // User is logged in, proceed to checkout
-      toggleCart();
-      navigate('/checkout');
-    } finally {
-      setIsCheckingAuth(false);
-    }
+  const handleCheckout = () => {
+    if (items.length === 0) return;
+    // Close cart sidebar then navigate to checkout
+    toggleCart();
+    navigate('/checkout');
   };
 
   return (
@@ -194,12 +175,11 @@ const Cart: React.FC = () => {
 
               {/* Checkout Button */}
               <button
-                className={`w-full btn btn-primary py-3 ${isCheckingAuth ? 'opacity-50 cursor-not-allowed' : ''}`}
+                className="w-full btn btn-primary py-3"
                 onClick={handleCheckout}
-                disabled={isCheckingAuth}
                 type="button"
               >
-                {isCheckingAuth ? 'Checking login...' : 'Proceed to Checkout'}
+                Proceed to Checkout
               </button>
 
               {/* Continue Shopping */}

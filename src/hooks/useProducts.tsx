@@ -7,15 +7,7 @@ export default function useProducts() {
   const [products, setProducts] = useState<Product[]>(() => productsAdapter.getAllProductsSync());
 
   useEffect(() => {
-    const handle = () => setProducts(productsAdapter.getAllProductsSync());
-    
-    // Fetch from API on mount
-    productsAdapter.getAllProductsAsync().then(apiProducts => {
-      setProducts(apiProducts);
-    }).catch(e => {
-      console.warn('Failed to fetch products from API, using cached/mock data:', e);
-    });
-    
+  const handle = () => setProducts(productsAdapter.getAllProductsSync());
     // listen to our custom event for same-tab updates
     window.addEventListener('kastokool_products_updated', handle as EventListener);
     // also listen to storage events for cross-tab updates

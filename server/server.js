@@ -55,29 +55,53 @@ try {
 
 // Basic security middleware
 app.use(helmet());
-// If running behind a proxy (Render, Heroku, etc) we need to trust the first proxy
-// so req.ip and secure detection work correctly. Do this before rate limiting.
+
+// Trust proxy for Render deployment (must be before CORS and rate limiting)
 app.set('trust proxy', 1);
+
+// CORS Configuration - Allow requests from Netlify and localhost
+const allowedOrigins = [
+  'https://kastokool.netlify.app',
+  'http://localhost:5173'
+];
+
+app.use(cors({
+  origin: (origin, callback) => {
+    // Allow requests with no origin (mobile apps, Postman, etc.)
+    if (!origin) return callback(null, true);
+    
+    if (allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    
+    return callback(new Error('Not allowed by CORS'));
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+  allowedHeaders: [
+    'Origin',
+    'X-Requested-With',
+    'Content-Type',
+    'Accept',
+    'Authorization',
+    'X-CSRF-Token',
+    'X-Admin-Token'
+  ],
+  exposedHeaders: ['set-cookie'],
+  optionsSuccessStatus: 200 // Support legacy browsers
+}));
+
+// Handle preflight OPTIONS requests
+app.options('*', cors());
 
 // Parse cookies first (csurf needs cookies), then parse JSON bodies so req.body is available
 app.use(cookieParser());
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // Rate limiter (apply globally)
 const apiLimiter = rateLimit({ windowMs: 60 * 1000, max: Number(process.env.RATE_LIMIT_MAX) || 120 });
 app.use(apiLimiter);
-
-// CORS: restrict to FRONTEND_ORIGIN if set
-const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
-const allowedOrigins = (process.env.FRONTEND_ORIGIN || 'http://localhost:5173').split(',');
-app.use(cors({
-  origin: (origin, cb) => {
-    // Allow requests with no origin (like mobile apps, curl, etc)
-    if (!origin) return cb(null, true);
-    cb(null, allowedOrigins.includes(origin));
-  },
-  credentials: true
-}));
 
 // HTTPS redirect middleware (trust proxy must be set if behind a proxy)
 if (process.env.ENFORCE_HTTPS === 'true') {
@@ -120,6 +144,15 @@ const requireAuth = (mongoAuth && mongoAuth.requireAuth) ? mongoAuth.requireAuth
     return res.status(401).json({ error: 'unauthorized' });
   }
 };
+
+// Health check endpoint for deployment monitoring
+app.get('/api/health', (req, res) => {
+  res.status(200).json({ 
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    mongodb: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected'
+  });
+});
 
 // CSRF token route - frontend can fetch this and set X-CSRF-Token header on mutating requests
 app.get('/api/csrf-token', csrfProtection, (req, res) => {
@@ -872,6 +905,24 @@ async function startServerWithFallback(app, { basePort, maxAttempts = 15 } = {})
   console.error(`Unable to bind any port in range starting at ${basePort}. Tried: ${attempted.join(', ')}`);
   process.exit(1);
 }
+
+// Global error handler for CORS and other errors
+app.use((err, req, res, next) => {
+  if (err.message === 'Not allowed by CORS') {
+    console.warn(`CORS blocked request from origin: ${req.headers.origin}`);
+    return res.status(403).json({ 
+      error: 'CORS: Origin not allowed',
+      origin: req.headers.origin 
+    });
+  }
+  
+  if (err.code === 'EBADCSRFTOKEN') {
+    return res.status(403).json({ error: 'Invalid CSRF token' });
+  }
+  
+  console.error('Unhandled error:', err);
+  res.status(500).json({ error: 'Internal server error' });
+});
 
 const BASE_PORT = Number(process.env.PORT) || 3001;
 startServerWithFallback(app, { basePort: BASE_PORT, maxAttempts: 20 }).catch(e => {

@@ -15,8 +15,6 @@ export async function csrfFetch(input: string, opts: RequestInit = {}, token?: s
       if (t) headers['Authorization'] = `Bearer ${t}`;
     }
   } catch (e) {}
-  // Always include credentials for all requests so cookies (JWT) are sent
-  opts.credentials = 'include';
   // default to JSON content-type for body-carrying requests unless explicitly set
   if (opts.method && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(opts.method.toUpperCase())) {
     if (!headers['Content-Type'] && !headers['content-type'] && !(opts.body instanceof FormData)) {
@@ -24,6 +22,7 @@ export async function csrfFetch(input: string, opts: RequestInit = {}, token?: s
     }
     // prefer explicit token param, then window global, then nothing
     try { const w = (window as any); if (token) headers['X-CSRF-Token'] = token; else if (w && w.__KASTOKOOL_CSRF) headers['X-CSRF-Token'] = w.__KASTOKOOL_CSRF; } catch (e) {}
+    opts.credentials = 'include';
   }
   opts.headers = headers;
   return fetch(input, opts);

@@ -23,17 +23,7 @@ import { mockProducts } from './mockProducts';
 
 export async function getAllProductsAsync(): Promise<Product[]> {
   const fromApi = await fetchProductsFromApi();
-  if (Array.isArray(fromApi) && fromApi.length > 0) {
-    const normalized = fromApi.map(normalize);
-    // Update localStorage with API products
-    try {
-      localStorage.setItem('kastokool_products', JSON.stringify(normalized));
-      window.dispatchEvent(new CustomEvent('kastokool_products_updated'));
-    } catch (e) {
-      console.warn('Failed to cache API products:', e);
-    }
-    return normalized;
-  }
+  if (Array.isArray(fromApi) && fromApi.length > 0) return fromApi.map(normalize);
   return mockProducts.map(normalize);
 }
 
@@ -81,11 +71,9 @@ export async function persistProducts(products: Product[]) {
   } catch (e) {}
 }
 
-function normalize(p: any): Product {
+function normalize(p: Product): Product {
   return {
     ...p,
-    // Ensure id is always present - map _id to id if needed
-    id: p.id || (p._id ? String(p._id) : `product-${Date.now()}-${Math.random()}`),
     images: (p.images || []).map(u => {
       try { return resolveImagePath(u) as string; } catch (e) { return '/assets/placeholder-product.jpg'; }
     })

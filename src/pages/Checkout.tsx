@@ -1,19 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Smartphone, Trash2, Plus, Minus } from 'lucide-react';
 import { useCartStore } from '../store/cartStore';
 import resolveImagePath from '../utils/resolveImagePath';
 import { Link } from 'react-router-dom';
 import useFormValidation from '../hooks/useFormValidation';
-import { placeOrder, Order, Customer, ProductUpdate } from '../api/excelApi';
-import { getCurrentUser } from '../utils/auth';
 
 const Checkout: React.FC = () => {
   const { items, getTotalPrice, updateQuantity, removeFromCart, clearCart } = useCartStore();
   const [customerInfo, setCustomerInfo] = useState({ name: '', email: '', phone: '', address: '', city: 'Kathmandu', country: 'Nepal' });
   const [paymentMethod, setPaymentMethod] = useState<'esewa' | 'khalti'>('esewa');
   const [orderPlaced, setOrderPlaced] = useState(false);
-  const [isPlacingOrder, setIsPlacingOrder] = useState(false);
   const { errors, validateField, validateAll, clearField } = useFormValidation();
 
   const subtotal = getTotalPrice();
@@ -22,27 +19,6 @@ const Checkout: React.FC = () => {
 
   const handleInputChange = (field: string, value: string) => setCustomerInfo(prev => ({ ...prev, [field]: value }));
 
-  // Load user information on component mount
-  useEffect(() => {
-    const loadUserInfo = async () => {
-      try {
-        const user = await getCurrentUser();
-        if (user) {
-          setCustomerInfo(prev => ({
-            ...prev,
-            name: user.name || prev.name,
-            email: user.email || prev.email,
-            phone: user.phone || prev.phone
-          }));
-        }
-      } catch (error) {
-        console.warn('Failed to load user info:', error);
-      }
-    };
-    
-    loadUserInfo();
-  }, []);
-
   const rules = {
     name: (v: string) => (!v || v.trim().length < 2 ? 'Please enter your full name (min 2 chars)' : null),
     email: (v: string) => (!v || !v.includes('@') ? 'Please enter a valid email' : null),
@@ -50,70 +26,13 @@ const Checkout: React.FC = () => {
     address: (v: string) => (!v || v.trim().length < 3 ? 'Address is required' : null),
   };
 
-  const handlePlaceOrder = async () => {
+  const handlePlaceOrder = () => {
     const formErrors = validateAll(customerInfo, rules as any);
     if (Object.keys(formErrors).length > 0) return;
-    
-    setIsPlacingOrder(true);
-    try {
-      // Get current authenticated user
-      const currentUser = await getCurrentUser();
-      const userId = currentUser?._id || currentUser?.id || '';
-      
-      // Prepare order data in the format expected by the API
-      const order: Order = {
-        id: 'ORD' + Date.now().toString(), // Generate unique order ID
-        customerId: userId, // Use authenticated user's ID
-        customerName: customerInfo.name,
-        email: customerInfo.email,
-        phone: customerInfo.phone,
-        phoneNumber: customerInfo.phone,
-        deliveryLocation: `${customerInfo.address}, ${customerInfo.city}, ${customerInfo.country}`,
-        products: items.map(item => ({
-          id: item.id,
-          name: item.name,
-          qty: typeof item.quantity === 'number' && !isNaN(item.quantity) ? item.quantity : 1,
-          price: typeof item.price === 'number' && !isNaN(item.price) ? item.price : 0,
-          size: item.selectedSize,
-          subtotal: (typeof item.price === 'number' && !isNaN(item.price) ? item.price : 0) * (typeof item.quantity === 'number' && !isNaN(item.quantity) ? item.quantity : 1)
-        })),
-        total: finalTotal,
-        paymentStatus: 'pending',
-        deliveryAddress: `${customerInfo.address}, ${customerInfo.city}, ${customerInfo.country}`,
-        date: new Date().toISOString()
-      };
-
-      const customer: Customer = {
-        id: userId, // Use authenticated user's ID
-        name: customerInfo.name,
-        email: customerInfo.email,
-        phone: customerInfo.phone,
-        address: `${customerInfo.address}, ${customerInfo.city}, ${customerInfo.country}`,
-        deliveryAddress: `${customerInfo.address}, ${customerInfo.city}, ${customerInfo.country}`,
-        dateJoined: new Date().toISOString()
-      };
-
-      const productUpdates: ProductUpdate[] = []; // Can be extended for stock management
-
-      console.log('Placing order:', { order, customer, productUpdates });
-      
-      // Call the API to place the order
-      const result = await placeOrder(order, customer, productUpdates);
-      
-      if (result.success) {
-        console.log('Order placed successfully!');
-        setOrderPlaced(true);
-        clearCart();
-      } else {
-        console.error('Order placement failed:', result);
-        alert('Failed to place order. Please try again.');
-      }
-    } catch (error) {
-      console.error('Error placing order:', error);
-      alert('An error occurred while placing your order. Please try again.');
-    } finally {
-      setIsPlacingOrder(false);
-    }
+    // Simulate order placement
+    console.log('Order placed:', { customer: customerInfo, items, total: finalTotal, paymentMethod });
+    setOrderPlaced(true);
+    clearCart();
   };
 
   // Render main layout always; show empty state or checkout grid inside.
@@ -138,32 +57,7 @@ const Checkout: React.FC = () => {
       </section>
 
       <div className="container mx-auto px-4 py-12">
-        {orderPlaced ? (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.8 }}
-            animate={{ opacity: 1, scale: 1 }}
-            transition={{ duration: 0.6 }}
-            className="flex flex-col items-center justify-center py-24"
-          >
-            <div className="w-24 h-24 bg-green-500 rounded-full flex items-center justify-center mx-auto mb-6">
-              <svg className="w-12 h-12 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-              </svg>
-            </div>
-            <h2 className="text-3xl font-bold text-black mb-4">Order Placed Successfully!</h2>
-            <p className="text-gray-600 mb-6 text-center max-w-md">
-              Thank you for your order! We'll send you a confirmation email shortly and keep you updated on your order status.
-            </p>
-            <div className="space-y-3">
-              <Link to="/shop" className="block bg-black text-white px-8 py-3 font-bold uppercase tracking-wider hover:bg-gray-800 transition-colors text-center">
-                Continue Shopping
-              </Link>
-              <Link to="/" className="block bg-gray-200 text-black px-8 py-3 font-bold uppercase tracking-wider hover:bg-gray-300 transition-colors text-center">
-                Return Home
-              </Link>
-            </div>
-          </motion.div>
-        ) : items.length === 0 ? (
+        {items.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-24">
             <div className="w-24 h-24 bg-[#dc2626] rounded-full flex items-center justify-center mx-auto mb-6">
               <svg className="w-12 h-12 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -311,11 +205,11 @@ const Checkout: React.FC = () => {
               whileHover={{ scale: 1.03 }}
               whileTap={{ scale: 0.98 }}
               onClick={handlePlaceOrder}
-              disabled={Object.keys(errors).some(k => errors[k]) || isPlacingOrder}
-              className={`w-full font-bold uppercase tracking-wider text-white transition-all duration-300 text-lg rounded-lg ${Object.keys(errors).some(k => errors[k]) || isPlacingOrder ? 'bg-gray-300 cursor-not-allowed' : 'py-4 bg-gradient-to-r from-red-600 to-red-400 hover:from-red-400 hover:to-red-600'}`}
+              disabled={Object.keys(errors).some(k => errors[k])}
+              className={`w-full font-bold uppercase tracking-wider text-white transition-all duration-300 text-lg rounded-lg ${Object.keys(errors).some(k => errors[k]) ? 'bg-gray-300 cursor-not-allowed' : 'py-4 bg-gradient-to-r from-red-600 to-red-400 hover:from-red-400 hover:to-red-600'}`}
               style={{ minHeight: 48 }}
             >
-              {isPlacingOrder ? 'PLACING ORDER...' : `PLACE ORDER - Rs. ${finalTotal.toLocaleString()}`}
+              PLACE ORDER - Rs. {finalTotal.toLocaleString()}
             </motion.button>
           </motion.div>
           </div>

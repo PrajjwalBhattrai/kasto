@@ -4,7 +4,7 @@ import { csrfFetch } from '../utils/api';
 import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import { Eye, EyeOff, User, Lock, Mail } from 'lucide-react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import useFormValidation from '../hooks/useFormValidation';
 
 const LoginPage = () => {
@@ -28,8 +28,6 @@ const LoginPage = () => {
     confirmPassword: (v: string, form: any) => (form.password !== v ? 'Passwords do not match' : null),
   };
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const redirectTo = searchParams.get('redirect') || '/';
 
   const handleInputChange = (field: string, value: string) => {
     setFormData(prev => ({ ...prev, [field]: value }));
@@ -95,7 +93,7 @@ const LoginPage = () => {
         if (!res.ok) throw new Error(json?.error || 'Login failed');
         localStorage.setItem('user', JSON.stringify(json.user));
         if (json.token) localStorage.setItem('token', json.token);
-        navigate(redirectTo);
+        navigate('/');
       } else {
         const res = await csrfFetch(`${API_BASE}/api/signup`, { method: 'POST', body: JSON.stringify({ name: formData.name, email: formData.email, password: formData.password, phone: formData.phone }) }, csrf);
         const contentType = res.headers.get('content-type') || '';
@@ -109,7 +107,7 @@ const LoginPage = () => {
         if (!res.ok) throw new Error(json?.error || 'Signup failed');
         localStorage.setItem('user', JSON.stringify(json.user));
         if (json.token) localStorage.setItem('token', json.token);
-        navigate(redirectTo);
+        navigate('/');
       }
     } catch (err: any) {
       setError(err?.message || 'An error occurred');
