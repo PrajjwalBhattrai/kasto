@@ -119,6 +119,8 @@ if (process.env.ENFORCE_HTTPS === 'true') {
 
 // CSRF protection for state-changing routes (stores token in cookie)
 // csurf requires cookieParser (or session) and body parsing to be in place first.
+// (removed duplicate declaration; see above for main config)
+// ...existing code...
 const csrfProtection = csurf({ cookie: true });
 
 // Expose a single explicit endpoint so the frontend can fetch a fresh CSRF token.
