@@ -59,43 +59,48 @@ app.use(helmet());
 // Trust proxy for Render deployment (must be before CORS and rate limiting)
 app.set('trust proxy', 1);
 
-// CORS Configuration - Allow requests from Netlify and localhost
+const isProd = process.env.NODE_ENV === 'production';
 const allowedOrigins = [
-  'https://kastokool.netlify.app',
-  'http://localhost:5173'
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  process.env.FRONTEND_ORIGIN || 'https://kastokool.netlify.app'
 ];
 
+app.use(cookieParser());
 app.use(cors({
-  origin: (origin, callback) => {
-    // Allow requests with no origin (mobile apps, Postman, etc.)
-    if (!origin) return callback(null, true);
-    
-    if (allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-    
-    return callback(new Error('Not allowed by CORS'));
+  origin: (origin, cb) => {
+    if (!origin || allowedOrigins.includes(origin)) cb(null, true);
+    else cb(new Error('Not allowed by CORS'));
   },
   credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: [
-    'Origin',
-    'X-Requested-With',
-    'Content-Type',
-    'Accept',
-    'Authorization',
-    'X-CSRF-Token',
-    'X-Admin-Token'
-  ],
-  exposedHeaders: ['set-cookie'],
-  optionsSuccessStatus: 200 // Support legacy browsers
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token'],
 }));
 
-// Handle preflight OPTIONS requests
-app.options('*', cors());
+const csrfProtection = csurf({
+  cookie: {
+    httpOnly: true,
+    sameSite: isProd ? 'none' : 'lax',
+    secure: isProd,
+  },
+});
 
-// Parse cookies first (csurf needs cookies), then parse JSON bodies so req.body is available
-app.use(cookieParser());
+// Health check endpoint (optional, but recommended)
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok' });
+});
+
+// CSRF token endpoint
+app.get('/api/csrf-token', csrfProtection, (req, res) => {
+  res.json({ csrfToken: req.csrfToken() });
+});
+
+// Apply CSRF protection to mutating requests
+app.use((req, res, next) => {
+  if (['POST','PUT','DELETE','PATCH'].includes(req.method)) return csrfProtection(req, res, next);
+  next();
+});
+
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
