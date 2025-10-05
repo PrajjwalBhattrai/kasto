@@ -119,3 +119,32 @@ export async function ensureValidToken() {
     return null;
   }
 }
+
+// Get current user information from the server
+export async function getCurrentUser() {
+  try {
+    const API_BASE = (import.meta as any).env?.VITE_API_BASE || '';
+    const { csrfFetch } = await import('../utils/api');
+    
+    const response = await csrfFetch(`${API_BASE}/api/me`, { 
+      method: 'GET',
+      credentials: 'include'
+    });
+    
+    if (!response.ok) {
+      return null;
+    }
+    
+    const data = await response.json();
+    return data.user || null;
+  } catch (error) {
+    console.warn('Failed to get current user:', error);
+    return null;
+  }
+}
+
+// Check if user is currently logged in
+export async function isUserLoggedIn() {
+  const user = await getCurrentUser();
+  return !!user;
+}

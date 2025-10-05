@@ -380,12 +380,30 @@ router.get('/upload/private/:filename', requireAdminAuthLocal, (req, res) => {
   res.sendFile(p);
 });
 
-// Toggle pin for an item in a JSON-backed store: products, customers, orders, submissions
+// Toggle pin for an item in a JSON-backed store or MongoDB: products, customers, orders, submissions
 // Require admin auth for pin/unpin operations
-router.post('/pin', requireAdminAuthLocal, (req, res) => {
+router.post('/pin', requireAdminAuthLocal, async (req, res) => {
   try {
     const { type, id, pinned } = req.body || {};
     if (!type || !id) return res.status(400).json({ success: false, error: 'type and id required' });
+    
+    // Handle orders in MongoDB
+    if (type === 'orders') {
+      try {
+        const Order = require('./models/Order');
+        const order = await Order.findById(id);
+        if (!order) return res.status(404).json({ success: false, error: 'order not found' });
+        order.pinned = !!pinned;
+        await order.save();
+        appendAudit('pin', [id], req.ip || req.headers['x-forwarded-for'] || 'server');
+        return res.json({ success: true, item: order });
+      } catch (err) {
+        console.warn('Failed to pin order in MongoDB:', err?.message || err);
+        // Fall back to JSON file method
+      }
+    }
+    
+    // Handle other types with JSON files
     const mapping = {
       products: 'products.json',
       customers: 'customers.json',

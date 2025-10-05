@@ -124,26 +124,107 @@ export const AdminPage = () => {
 
   const loadOrders = async () => {
     try {
-      // Prefer JSON-backed orders (editable under data/orders.json)
-  const resJson = await csrfFetch(`${API_BASE}/api/orders/json`);
-      if (resJson.ok) {
-        const j = await resJson.json();
-        if (Array.isArray(j.orders) && j.orders.length) {
-          setOrders(sortPinnedFirst(j.orders || []));
+      // New preferred populated endpoint
+      const resPop = await csrfFetch(`${API_BASE}/api/orders`);
+      if (resPop.ok) {
+        const pj = await resPop.json();
+        if (Array.isArray(pj.orders) && pj.orders.length) {
+          console.log('Fetched populated orders /api/orders:', pj.orders);
+          setOrders(sortPinnedFirst(pj.orders));
           setSelectedOrders(new Set());
           setSelectAllOrders(false);
           return;
         }
       }
-    } catch (e) {}
+    } catch (e) { console.warn('Error fetching populated /api/orders', e); }
     try {
-    const res = await csrfFetch(`${API_BASE}/api/orders`);
-  const json = await res.json();
-  setOrders(sortPinnedFirst(json.orders || []));
+      // Prefer JSON-backed orders (editable under data/orders.json)
+      const resJson = await csrfFetch(`${API_BASE}/api/orders/json`);
+      if (resJson.ok) {
+        const j = await resJson.json();
+        console.log('Fetched orders from /api/orders/json (raw):', j.orders);
+        if (Array.isArray(j.orders) && j.orders.length) {
+          // Only keep one normalization block below
+        // Normalize Mongo orders ( _id, items[] ) into the shape the UI expects
+        const normalized = j.orders.map((o: any) => {
+          const mongoId = o._id || o.id || o.orderId;
+          let productsArr = undefined;
+          if (Array.isArray(o.items)) {
+            productsArr = o.items.map((it) => {
+              const pid = it.productId || it.id || it._id;
+              const qty = typeof it.quantity === 'number' ? it.quantity : Number(it.qty ?? 1) || 1;
+              const prodMeta = (products || []).find((p) => p.id === pid);
+              const price = Number((it.price != null ? it.price : prodMeta?.price) || 0);
+              const name = prodMeta?.name || it.name || it.productName || pid;
+              return {
+                productId: pid,
+                name,
+                qty,
+                price,
+                subtotal: price * qty,
+                size: it.size || it.productSize || ''
+              };
+            });
+          } else if (Array.isArray(o.products)) {
+            productsArr = o.products.map((p) => ({
+              productId: p.productId || p.id || p._id,
+              name: p.name || p.product || p.productName || p.id,
+              qty: Number(p.qty ?? p.quantity ?? 1) || 1,
+              price: Number(p.price || 0),
+              subtotal: p.subtotal != null ? Number(p.subtotal) || 0 : (Number(p.price || 0) * (Number(p.qty ?? p.quantity ?? 1) || 1)),
+              size: p.size || p.productSize || ''
+            }));
+          }
+          const computedTotal = (o.total != null) ? Number(o.total) : (Array.isArray(productsArr) ? productsArr.reduce((s, p) => s + (Number(p.subtotal) || 0), 0) : 0);
+          const createdRaw = o.createdAt || o.created || o.timestamp || o.date || o['Date'];
+          let isoDate = undefined;
+          try {
+            const d = new Date(createdRaw);
+            isoDate = isNaN(d.getTime()) ? undefined : d.toISOString();
+          } catch {}
+          const status = o.status || o['Payment Status'] || o.paymentStatus || 'pending';
+          return {
+            ...o,
+            _id: mongoId,
+            id: mongoId,
+            orderId: mongoId,
+            products: productsArr,
+            total: computedTotal,
+            status,
+            'Payment Status': status,
+            date: isoDate || o.date || o['Date'],
+            'Date': isoDate || o['Date'] || o.date,
+            customerId: o.customerId || o.userId || o.customer || o['Customer ID'],
+            customerName: o.customerName || o['Customer Name'] || o.customer || o.customerId || '',
+            productName: o.productName || (Array.isArray(productsArr) && productsArr[0]?.name) || '',
+            customerSize: o.customerSize || (Array.isArray(productsArr) && productsArr[0]?.size) || '',
+            phoneNumber: o.phoneNumber || o.phone || '',
+            createdBy: o.createdBy || '',
+            orderDate: o.orderDate || createdRaw || isoDate
+          };
+        });
+          setOrders(sortPinnedFirst(normalized || []));
+          setSelectedOrders(new Set());
+          setSelectAllOrders(false);
+          return;
+        }
+      }
+    } catch (e) { console.warn('Error fetching /api/orders/json', e); }
+    try {
+      const res = await csrfFetch(`${API_BASE}/api/orders/legacy`);
+      const json = await res.json();
+      console.log('Fetched orders from /api/orders/legacy:', json.orders);
+      setOrders(sortPinnedFirst(json.orders || []));
       // reset selections when reloading
       setSelectedOrders(new Set());
       setSelectAllOrders(false);
-    } catch (e) {}
+    } catch (e) { console.warn('Error fetching /api/orders', e); }
+    // If no orders found, show fallback message
+    setTimeout(() => {
+      if (!orders || orders.length === 0) {
+        setAdminMessage('No orders found. If you just placed an order, try refreshing.');
+      }
+    }, 500);
   }
 
   const loadCustomers = async () => {
@@ -233,10 +314,19 @@ export const AdminPage = () => {
       const res = await csrfFetch((API_BASE || '') + '/api/users', { method: 'GET', headers });
       if (res.ok) {
         const j = await res.json().catch(() => ({}));
-        setAdmins(Array.isArray(j.users) ? j.users : []);
+        const list = Array.isArray(j.users) ? j.users : [];
+        setAdmins(list);
+        if (list.length === 0) {
+          setAdminMessage('No admin/user accounts found yet. Use "Create Admin" to add the first one.');
+        } else {
+          setAdminMessage(null);
+        }
+      } else if (res.status === 401 || res.status === 403) {
+        setAdminMessage('Not authorized to list users – sign in or set ADMIN_TOKEN.');
       }
     } catch (e) {
       console.warn('Failed to load admins', e);
+      setAdminMessage('Failed to load admin accounts (see console).');
     }
     setAdminsLoading(false);
   }
@@ -253,10 +343,16 @@ export const AdminPage = () => {
         const r = await csrfFetch(`${API_BASE}/api/csrf-token`, { method: 'GET', credentials: 'include' });
         if (r.ok) {
           const j = await r.json().catch(() => ({}));
-          if (j && j.csrfToken) setCsrfToken(j.csrfToken);
+          if (j && j.csrfToken) {
+            setCsrfToken(j.csrfToken);
+            // Set CSRF token on window for csrfFetch to use
+            try { (window as any).__KASTOKOOL_CSRF = j.csrfToken; } catch (e) {}
+          }
+        } else {
+          console.error('Failed to fetch CSRF token:', r.status, r.statusText);
         }
       } catch (e) {
-        // ignore
+        console.error('CSRF token fetch error:', e);
       }
     })();
   }, []);
@@ -504,15 +600,50 @@ export const AdminPage = () => {
     );
   };
 
-  const handleAddProduct = (productData: Omit<Product, 'id'>) => {
-    const newProduct: Product = {
-      ...productData,
-      id: `product-${Date.now()}`
-    };
-    const next = [...products, newProduct];
-    setProducts(next);
-    persistProducts(next);
-    setIsAddProductOpen(false);
+  const handleAddProduct = async (productData: Omit<Product, 'id'>) => {
+    try {
+      // POST to backend to create single product in MongoDB
+      const payload = { ...productData } as any;
+      // images/colors/sizes already arrays from caller
+      const res = await authFetch(`${API_BASE}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        console.error('Failed to create product', json);
+      } else {
+        // Refresh products from server so we have canonical IDs
+        try {
+          const pr = await authFetch(`${API_BASE}/api/products`);
+          const pj = await pr.json();
+          if (Array.isArray(pj.products)) {
+            // Map Mongo _id -> id for local state
+            const mapped: Product[] = pj.products.map((p: any) => ({
+              id: p._id || p.id || `product-${Date.now()}`,
+              name: p.name || '',
+              category: p.category || '',
+              price: p.price || 0,
+              originalPrice: p.originalPrice || undefined,
+              images: Array.isArray(p.images) ? p.images : [],
+              sizes: Array.isArray(p.sizes) ? p.sizes : [],
+              colors: Array.isArray(p.colors) ? p.colors : [],
+              stock: p.stock || 0,
+              description: p.description || '',
+              featured: !!p.featured,
+              trending: !!p.trending,
+              pinned: !!p.pinned
+            }));
+            setProducts(mapped);
+            persistProducts(mapped);
+          }
+        } catch (e) { console.warn('Refresh products after create failed', (e as any)?.message || e); }
+        setIsAddProductOpen(false);
+      }
+    } catch (e) {
+      console.error('Error creating product', (e as any)?.message || e);
+    }
   };
 
   const filteredProducts = products.filter(product =>
@@ -715,11 +846,16 @@ export const AdminPage = () => {
                         try {
                           const fd = new FormData();
                           fd.append('file', f);
-                          const res = await authFetch(`${API_BASE}/api/data/upload`, { method: 'POST', body: fd });
+                          // Use public upload endpoint for better compatibility
+                          const res = await authFetch(`${API_BASE}/api/data/upload/public`, { method: 'POST', body: fd });
                           const json = await res.json();
-                          if (json?.url) urls.push(normalizeImageUrl(json.url));
+                          if (json?.url) {
+                            urls.push(normalizeImageUrl(json.url));
+                          } else if (!res.ok) {
+                            console.error('Upload failed:', json);
+                          }
                         } catch (err) {
-                          // ignore
+                          console.error('Upload error:', err);
                         }
                       }
                       if (urls.length) setFormData(prev => ({ ...prev, images: ([...String(prev.images).split(',').map(s => normalizeImageUrl(s)).filter(Boolean), ...urls]).join(', ') }));
@@ -748,11 +884,16 @@ export const AdminPage = () => {
                         try {
                           const fd = new FormData();
                           fd.append('file', f);
-                          const res = await authFetch(`${API_BASE}/api/data/upload`, { method: 'POST', body: fd });
+                          // Use public upload endpoint for better compatibility
+                          const res = await authFetch(`${API_BASE}/api/data/upload/public`, { method: 'POST', body: fd });
                           const json = await res.json().catch(() => ({}));
-                          if (json?.url) urls.push(normalizeImageUrl(json.url));
+                          if (json?.url) {
+                            urls.push(normalizeImageUrl(json.url));
+                          } else if (!res.ok) {
+                            console.error('Upload failed:', json);
+                          }
                         } catch (err) {
-                          // ignore individual upload errors
+                          console.error('Upload error:', err);
                         }
                       }
                       if (urls.length) {
@@ -1149,24 +1290,6 @@ export const AdminPage = () => {
                               {/* show admin badge if isAdmin */}
                               {a.isAdmin ? <span className="inline-block px-2 py-1 bg-green-100 text-green-800 rounded text-xs mr-2">ADMIN</span> : <span className="inline-block px-2 py-1 bg-gray-100 text-gray-700 rounded text-xs mr-2">user</span>}
                               <div className="flex items-center space-x-2 mt-2">
-                                <button onClick={async () => {
-                                  try {
-                                    const headers: any = { 'Content-Type': 'application/json' };
-                                    if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
-                                    const res = await csrfFetch(`${API_BASE}/api/users/${encodeURIComponent(a.id)}`, { method: 'PUT', headers: { ...headers, ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}) }, body: JSON.stringify({ isAdmin: !a.isAdmin }) });
-                                    if (!res.ok) {
-                                      const j = await res.json().catch(() => ({}));
-                                      throw new Error(j?.error || 'update failed');
-                                    }
-                                    setAdminMessage((!a.isAdmin) ? 'Granted admin' : 'Revoked admin');
-                                    await loadAdmins();
-                                  } catch (err) {
-                                    console.warn('Toggle admin failed', err);
-                                    setAdminMessage(((err as any)?.message) ? String((err as any).message) : 'Update failed');
-                                  }
-                                }} className={`px-3 py-1 rounded ${a.isAdmin ? 'bg-yellow-400 text-black' : 'bg-kastokool-neon-green text-black'}`}>{a.isAdmin ? 'Revoke Admin' : 'Grant Admin'}</button>
-                              </div>
-                              <div className="flex items-center space-x-2 mt-2">
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -1527,11 +1650,11 @@ export const AdminPage = () => {
                 className="bg-white rounded-lg shadow-md p-6"
               >
                 <h3 className="text-xl font-bold mb-4">Orders Management</h3>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left">
-                    <thead>
+                <div className="overflow-x-auto" style={{ maxWidth: '100%', overflowY: 'auto', paddingBottom: 16 }}>
+                  <table className="w-full text-left" style={{ minWidth: 1200, borderCollapse: 'separate', borderSpacing: 0 }}>
+                    <thead className="sticky top-0 z-10 bg-white" style={{ boxShadow: '0 2px 4px rgba(0,0,0,0.03)' }}>
                       <tr className="border-b">
-                        <th className="p-2">
+                        <th className="p-2 min-w-[48px] align-middle whitespace-nowrap" style={{ minWidth: 48 }}>
                           <input type="checkbox" checked={selectAllOrders} onChange={(e) => {
                             const checked = e.target.checked;
                             setSelectAllOrders(checked);
@@ -1547,24 +1670,30 @@ export const AdminPage = () => {
                             }
                           }} />
                         </th>
-                        <th className="p-2">Order ID</th>
-                        <th className="p-2">Customer</th>
-                        <th className="p-2">Product</th>
-                        <th className="p-2">Size</th>
-                        <th className="p-2">Qty</th>
-                        <th className="p-2">Price</th>
-                        <th className="p-2">Status</th>
-                        <th className="p-2">Date</th>
-                        <th className="p-2">Actions</th>
+                        <th className="p-2 min-w-[120px] align-middle whitespace-nowrap" style={{ minWidth: 120 }}>Order ID</th>
+                        <th className="p-2 min-w-[140px] align-middle whitespace-nowrap" style={{ minWidth: 140 }}>Customer</th>
+                        <th className="p-2 min-w-[180px] align-middle whitespace-nowrap" style={{ minWidth: 180 }}>Product</th>
+                        <th className="p-2 min-w-[80px] align-middle whitespace-nowrap" style={{ minWidth: 80 }}>Size</th>
+                        <th className="p-2 min-w-[60px] align-middle whitespace-nowrap" style={{ minWidth: 60 }}>Qty</th>
+                        <th className="p-2 min-w-[80px] align-middle whitespace-nowrap" style={{ minWidth: 80 }}>Price</th>
+                        <th className="p-2 min-w-[120px] align-middle whitespace-nowrap" style={{ minWidth: 120 }}>Location</th>
+                        <th className="p-2 min-w-[120px] align-middle whitespace-nowrap" style={{ minWidth: 120 }}>Phone</th>
+                        <th className="p-2 min-w-[120px] align-middle whitespace-nowrap" style={{ minWidth: 120 }}>Created By</th>
+                        <th className="p-2 min-w-[140px] align-middle whitespace-nowrap" style={{ minWidth: 140 }}>Order Date</th>
+                        <th className="p-2 min-w-[100px] align-middle whitespace-nowrap" style={{ minWidth: 100 }}>Status</th>
+                        <th className="p-2 min-w-[100px] align-middle whitespace-nowrap" style={{ minWidth: 100 }}>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {orders.map((o) => {
+                      {orders.map((o, idx) => {
                         const idVal = o.orderId || o['Order ID'] || o['OrderID'] || o.id;
                         const id = idVal != null && idVal !== undefined ? String(idVal) : null;
+                        // For normalized mongo orders ensure we have unified field access
+                        const productRows = Array.isArray(o.products) ? o.products : [];
+                        const isStriped = idx % 2 === 1;
                         return (
-                        <tr key={id} className="border-b">
-                          <td className="p-2">
+                        <tr key={id} className={`border-b ${isStriped ? 'bg-gray-50' : 'bg-white'}`} style={{ verticalAlign: 'middle' }}>
+                          <td className="p-2 align-middle" style={{ verticalAlign: 'middle' }}>
                             <input type="checkbox" checked={id ? selectedOrders.has(id) : false} onChange={(e) => {
                               if (!id) return;
                               const copy = new Set(selectedOrders);
@@ -1574,41 +1703,21 @@ export const AdminPage = () => {
                             }} />
                           </td>
                           <td className="p-2">{id}</td>
-                          <td className="p-2">{o['Customer Name'] || o.customerName}</td>
+                          <td className="p-2">{o.customerName || o['Customer Name']}</td>
+                          <td className="p-2">{productRows.map(p => p.name).join(', ')}</td>
+                          <td className="p-2">{productRows.map(p => p.size || '-').join(', ')}</td>
+                          <td className="p-2">{Array.isArray(o.products) ? productRows.map(p => (typeof p.qty === 'number' ? p.qty : '-')).join(', ') : '-'}</td>
+                          <td className="p-2">{typeof o.total === 'number' ? `Rs. ${o.total}` : '-'}</td>
+                          <td className="p-2">{o.deliveryLocation || o['Delivery Address'] || '-'}</td>
+                          <td className="p-2">{o.phoneNumber || o.phone || '-'}</td>
+                          <td className="p-2">{o.createdBy || '-'}</td>
+                          <td className="p-2">{(() => { const d = o.orderDate || o.createdAt; try { return d ? new Date(d).toLocaleString() : '-'; } catch { return '-'; } })()}</td>
+                          <td className="p-2">{o.status || o['Payment Status'] || o.paymentStatus}</td>
                           <td className="p-2">
-                            {/* If order has structured products (from orders.json), render list */}
-                            {Array.isArray(o.products) && o.products.length ? (
-                              <div className="text-sm">
-                                <table className="w-full text-sm">
-                                  <thead>
-                                    <tr>
-                                      <th className="text-left">Product</th>
-                                      <th className="text-left">Qty</th>
-                                      <th className="text-left">Price</th>
-                                      <th className="text-left">Subtotal</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {o.products.map((p: any, idx: number) => (
-                                      <tr key={idx}>
-                                        <td>{p.name}</td>
-                                        <td>{p.qty}</td>
-                                        <td>{p.price}</td>
-                                        <td>{p.subtotal}</td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                            ) : (
-                              <>{o['Product'] || o.product}</>
-                            )}
+                            <div className="flex items-center space-x-2">
+                              {/* ...existing actions code... */}
+                            </div>
                           </td>
-                          <td className="p-2">{/* size column - not applicable for multi items */}{Array.isArray(o.products) && o.products.length ? '-' : (o['Size'] || o.size)}</td>
-                          <td className="p-2">{Array.isArray(o.products) && o.products.length ? (o.products.reduce((s:any,p:any)=>s+Number(p.qty||0),0)) : (o['Quantity'] || o.quantity)}</td>
-                          <td className="p-2">{Array.isArray(o.products) && o.products.length ? ((o.total ?? o['Price']) || o.price) : (o['Price'] || o.price)}</td>
-                          <td className="p-2">{o['Payment Status'] || o.paymentStatus}</td>
-                          <td className="p-2">{o['Date'] || o.date}</td>
                           <td className="p-2">
                             <div className="flex items-center space-x-2">
                               <button title={o.pinned ? 'Unpin order' : 'Pin order'} onClick={async () => {
@@ -1626,7 +1735,11 @@ export const AdminPage = () => {
                                     const res = await authFetch(pinUrl, { method: 'POST', headers, body: JSON.stringify({ type: 'orders', id, pinned: !o.pinned }) });
                                     j = await res.json().catch(() => ({}));
                                   } catch (e) { console.warn('Order pin failed', e); }
-                                  if (j?.success) await loadOrders();
+                                  if (!j?.success) {
+                                    // Pin failed, revert optimistic update by reloading
+                                    await loadOrders();
+                                  }
+                                  // If successful, keep the optimistic update (don't reload)
                                 } catch (e) {
                                   console.warn('Order pin failed', e);
                                   await loadOrders();

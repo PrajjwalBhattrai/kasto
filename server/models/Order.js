@@ -11,6 +11,11 @@ const OrderItemSchema = new Schema({
 
 const OrderSchema = new Schema({
   customerId: { type: Schema.Types.ObjectId, ref: 'User', required: false },
+  customerName: { type: String, required: false },
+  deliveryLocation: { type: String, required: false },
+  phoneNumber: { type: String, required: false },
+  createdBy: { type: String, required: false },
+  pinned: { type: Boolean, default: false },
   items: { type: [OrderItemSchema], default: [] },
   total: { type: Number, default: 0 },
   status: { type: String, default: 'pending' }

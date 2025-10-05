@@ -32,7 +32,8 @@ const app = express();
     await mongoose.connect(MONGO_URI, { useNewUrlParser: true, useUnifiedTopology: true });
     console.log('Connected to MongoDB');
   } catch (err) {
-    console.error('Failed to connect to MongoDB:', err && err.message ? err.message : err);
+    console.warn('Failed to connect to MongoDB:', err && err.message ? err.message : err);
+    console.warn('Server will continue running with file-backed fallback mode');
   }
 })();
 
@@ -787,7 +788,23 @@ app.post('/api/order', async (req, res) => {
     // Persist order in MongoDB
     try {
       const customerId = customer && customer.id ? customer.id : null;
-      const orderDoc = await Order.create({ customerId: customerId ? customerId : null, items: (order.products || []).map(p => ({ productId: p.id || p.productId, quantity: Number(p.qty || p.quantity || 1), size: p.size, color: p.color })), total: Number(order.total || 0), status: order.paymentStatus || order.status || 'new' });
+      // Support both order.products and order.items for compatibility
+      const itemsSource = Array.isArray(order.items) && order.items.length ? order.items : (order.products || []);
+      const orderDoc = await Order.create({
+        customerId: customerId ? customerId : null,
+        customerName: order.customerName || (customer && customer.name) || '',
+        deliveryLocation: order.deliveryLocation || order.location || '',
+        phoneNumber: order.phoneNumber || (customer && customer.phone) || '',
+        createdBy: (customer && customer.email) || order.createdBy || '',
+        items: itemsSource.map(p => ({
+          productId: p.id || p.productId,
+          quantity: Number(p.qty ?? p.quantity ?? 1),
+          size: p.size,
+          color: p.color
+        })),
+        total: Number(order.total || 0),
+        status: order.paymentStatus || order.status || 'new'
+      });
       // update product stocks in DB if productUpdates provided
       if (Array.isArray(productUpdates) && productUpdates.length) {
         for (const upd of productUpdates) {
@@ -896,26 +913,189 @@ try {
   console.warn('dataApi not available', e?.message || e);
 }
 
-// Get all orders
-app.get('/api/orders', (req, res) => {
-  const wb = loadWorkbook();
-  const wsOrders = wb.Sheets['Orders'];
-  const orders = XLSX.utils.sheet_to_json(wsOrders, { header: 1 });
-  // Remove header row and map to objects
-  const [header, ...rows] = orders;
-  const orderObjs = rows.map(row => {
-    const obj = {};
-    header.forEach((key, i) => { obj[key] = row[i]; });
-    return obj;
-  });
-  res.json({ orders: orderObjs });
+// Get all orders - prefer MongoDB, fallback to Excel
+app.get('/api/orders', async (req, res) => {
+  try {
+    // Try MongoDB first (same logic as /api/orders/json)
+    const orders = await Order.find({}).lean();
+    const customers = await User.find({}).lean();
+    const products = await Product.find({}).lean();
+    const customerMap = new Map(customers.map(c => [String(c._id), c]));
+    const productMap = new Map(products.map(p => [String(p._id), p]));
+    
+    const normalized = orders.map(o => {
+      let customerName = o.customerName || '';
+      if (!customerName && o.customerId && customerMap.has(String(o.customerId))) {
+        customerName = customerMap.get(String(o.customerId)).name || '';
+      }
+      if (!customerName) customerName = 'Unknown Customer';
+      
+      const deliveryLocation = o.deliveryLocation || 'Not specified';
+      
+      let phoneNumber = o.phoneNumber || '';
+      if (!phoneNumber && o.customerId && customerMap.has(String(o.customerId))) {
+        phoneNumber = customerMap.get(String(o.customerId)).phone || '';
+      }
+      if (!phoneNumber) phoneNumber = 'Not provided';
+      
+      // Created by - always use customer email if available
+      let createdBy = '';
+      console.log(`Order ${o._id}: customerId='${o.customerId}', customerMap has: ${customerMap.has(String(o.customerId))}`);
+      if (o.customerId && customerMap.has(String(o.customerId))) {
+        const customer = customerMap.get(String(o.customerId));
+        createdBy = customer.email || 'Unknown Email';
+        console.log(`Found customer for order ${o._id}: email=${customer.email}`);
+      } else {
+        createdBy = o.createdBy || 'System';
+        console.log(`No customer found for order ${o._id}, using: ${createdBy}`);
+      }
+      
+      let products = [];
+      if (Array.isArray(o.items)) {
+        products = o.items.map(it => {
+          const productId = it.productId || '';
+          let name = String(productId);
+          if (productId && productMap.has(String(productId))) {
+            name = productMap.get(String(productId)).name || String(productId);
+          }
+          return {
+            productId: productId,
+            name: name,
+            qty: it.quantity || 1,
+            price: it.price || 0,
+            size: it.size || '',
+            color: it.color || ''
+          };
+        });
+      }
+      
+      return {
+        _id: o._id,
+        id: o._id,
+        orderId: o._id,
+        customerId: o.customerId,
+        customerName,
+        deliveryLocation,
+        phoneNumber,
+        createdBy,
+        pinned: !!o.pinned,
+        products,
+        total: o.total || 0,
+        status: o.status || 'pending',
+        createdAt: o.createdAt,
+        updatedAt: o.updatedAt,
+        orderDate: o.createdAt
+      };
+    });
+    
+    console.log(`/api/orders: Returned ${normalized.length} normalized orders`);
+    return res.json({ orders: normalized });
+  } catch (err) {
+    console.warn('MongoDB orders failed, falling back to Excel:', err?.message || err);
+    // Fallback to Excel workbook
+    try {
+      const wb = loadWorkbook();
+      const wsOrders = wb.Sheets['Orders'];
+      const orders = XLSX.utils.sheet_to_json(wsOrders, { header: 1 });
+      const [header, ...rows] = orders;
+      const orderObjs = rows.map(row => {
+        const obj = {};
+        header.forEach((key, i) => { obj[key] = row[i]; });
+        return obj;
+      });
+      res.json({ orders: orderObjs });
+    } catch (excelErr) {
+      console.error('Both MongoDB and Excel failed:', excelErr?.message || excelErr);
+      res.status(500).json({ error: 'failed to read orders' });
+    }
+  }
 });
 
 // Also provide JSON-backed orders endpoint
 app.get('/api/orders/json', async (req, res) => {
   try {
+    // Fetch all orders and populate customer and product info
     const orders = await Order.find({}).lean();
-    return res.json({ orders });
+    // Fetch all customers and products for name lookup
+    const customers = await User.find({}).lean();
+    const products = await Product.find({}).lean();
+    // Helper maps for fast lookup
+    const customerMap = new Map(customers.map(c => [String(c._id), c]));
+    const productMap = new Map(products.map(p => [String(p._id), p]));
+    
+    console.log(`Fetched ${orders.length} orders, ${customers.length} customers, ${products.length} products`);
+    
+    // Normalize orders with readable names and metadata
+    const normalized = orders.map(o => {
+      // Customer name - populate from user if missing
+      let customerName = o.customerName || '';
+      if (!customerName && o.customerId && customerMap.has(String(o.customerId))) {
+        customerName = customerMap.get(String(o.customerId)).name || '';
+      }
+      if (!customerName) customerName = 'Unknown Customer';
+      
+      // Delivery location - set default if missing
+      const deliveryLocation = o.deliveryLocation || 'Not specified';
+      
+      // Phone number - populate from user if missing
+      let phoneNumber = o.phoneNumber || '';
+      if (!phoneNumber && o.customerId && customerMap.has(String(o.customerId))) {
+        phoneNumber = customerMap.get(String(o.customerId)).phone || '';
+      }
+      if (!phoneNumber) phoneNumber = 'Not provided';
+      
+      // Created by - always use customer email if available, ignore stored createdBy
+      let createdBy = '';
+      if (o.customerId && customerMap.has(String(o.customerId))) {
+        const customer = customerMap.get(String(o.customerId));
+        createdBy = customer.email || 'Unknown Email';
+        console.log(`Found customer for order ${o._id}: ${customer.email}`);
+      } else {
+        createdBy = o.createdBy || 'System';
+        console.log(`No customer found for order ${o._id}, using: ${createdBy}`);
+      }
+      
+      // Process products array for the normalized frontend format
+      let products = [];
+      if (Array.isArray(o.items)) {
+        products = o.items.map(it => {
+          const productId = it.productId || '';
+          let name = String(productId);
+          if (productId && productMap.has(String(productId))) {
+            name = productMap.get(String(productId)).name || String(productId);
+          }
+          return {
+            productId: productId,
+            name: name,
+            qty: it.quantity || 1,
+            price: it.price || 0,
+            size: it.size || '',
+            color: it.color || ''
+          };
+        });
+      }
+      
+      return {
+        _id: o._id,
+        id: o._id,
+        orderId: o._id,
+        customerId: o.customerId,
+        customerName,
+        deliveryLocation,
+        phoneNumber,
+        createdBy,
+        pinned: !!o.pinned,
+        products,
+        total: o.total || 0,
+        status: o.status || 'pending',
+        createdAt: o.createdAt,
+        updatedAt: o.updatedAt,
+        orderDate: o.createdAt
+      };
+    });
+    
+    console.log(`Normalized ${normalized.length} orders with complete metadata`);
+    return res.json({ orders: normalized });
   } catch (err) {
     console.error('Failed to read orders from DB', err?.message || err);
     return res.status(500).json({ error: 'failed to read orders' });

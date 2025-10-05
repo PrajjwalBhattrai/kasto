@@ -126,7 +126,7 @@ const Shop: React.FC = () => {
 
             <div className={`grid gap-6 ${viewMode === 'grid' ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3' : 'grid-cols-1'}`}>
               {sortedProducts.map((product: any, index) => (
-                <div key={product.id} onClick={() => navigate(`/product/${product.id}`)} className="bg-white rounded-xl overflow-hidden shadow-soft hover:shadow-medium transition-all duration-300 group cursor-pointer">
+                <div key={product.id || `product-${index}`} onClick={() => product.id && navigate(`/product/${product.id}`)} className="bg-white rounded-xl overflow-hidden shadow-soft hover:shadow-medium transition-all duration-300 group cursor-pointer">
                   <div className="relative aspect-square overflow-hidden">
                     <img src={resolveImagePath(product.images?.[0] ?? product.image)} alt={product.name} loading="lazy" onError={(e) => { const t = e.currentTarget as HTMLImageElement; t.onerror = null; t.src = '/assets/placeholder-product.jpg'; }} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
 
