@@ -121,7 +121,7 @@ if (process.env.ENFORCE_HTTPS === 'true') {
 // csurf requires cookieParser (or session) and body parsing to be in place first.
 // (removed duplicate declaration; see above for main config)
 // ...existing code...
-const csrfProtection = csurf({ cookie: true });
+// (removed duplicate declaration; see above for main config)
 
 // Expose a single explicit endpoint so the frontend can fetch a fresh CSRF token.
 // The csrfProtection middleware will generate the token and send it to the client.
