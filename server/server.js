@@ -25,15 +25,15 @@ const app = express();
 (async function connectMongo() {
   const MONGO_URI = process.env.MONGO_URI || null;
   if (!MONGO_URI) {
-    console.warn('MONGO_URI not set - running in file-backed compatibility mode');
-    return;
+    console.error('MONGO_URI not set. Please set it in your .env file.');
+    process.exit(1);
   }
   try {
     await mongoose.connect(MONGO_URI, { useNewUrlParser: true, useUnifiedTopology: true });
-    console.log('Connected to MongoDB');
+    console.log('Connected to MongoDB Atlas');
   } catch (err) {
-    console.warn('Failed to connect to MongoDB:', err && err.message ? err.message : err);
-    console.warn('Server will continue running with file-backed fallback mode');
+    console.error('Failed to connect to MongoDB:', err && err.message ? err.message : err);
+    process.exit(1);
   }
 })();
 
@@ -55,72 +55,126 @@ try {
 
 // Basic security middleware
 app.use(helmet());
-
-// Trust proxy for Render deployment (must be before CORS and rate limiting)
-app.set('trust proxy', 1);
-
-const isProd = process.env.NODE_ENV === 'production';
+// ...existing code...
+// ...existing code...
+// --- CORS & CSRF Setup ---
 const allowedOrigins = [
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  process.env.FRONTEND_ORIGIN || 'https://kastokool.netlify.app'
+  "http://localhost:5173",
+  "https://kastokool.netlify.app",
+  "https://irradiative-kyson-deciduate.ngrok-free.dev"
 ];
 
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  console.log('Request origin:', origin); // Debug log
+  
+  // Only set CORS headers if origin is allowed
+  if (allowedOrigins.includes(origin)) {
+    res.header("Access-Control-Allow-Origin", origin);
+    res.header("Access-Control-Allow-Credentials", "true");
+    res.header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token");
+    
+    if (req.method === "OPTIONS") {
+      return res.status(200).end();
+    }
+  } else if (origin) {
+    // Log rejected origins for debugging
+    console.log('CORS: Origin not allowed:', origin);
+  }
+  
+  next();
+});
+
 app.use(cookieParser());
-app.use(cors({
-  origin: (origin, cb) => {
-    if (!origin || allowedOrigins.includes(origin)) cb(null, true);
-    else cb(new Error('Not allowed by CORS'));
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token'],
-}));
+app.use(express.json());
 
 const csrfProtection = csurf({
   cookie: {
     httpOnly: true,
-    sameSite: isProd ? 'none' : 'lax',
-    secure: isProd,
-  },
+    sameSite: "none",
+    secure: true
+  }
 });
 
-// Health check endpoint (optional, but recommended)
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok' });
+// Debug endpoint to check CORS headers
+app.get("/api/debug-cors", (req, res) => {
+  console.log('Debug request from origin:', req.headers.origin);
+  console.log('Response headers will be:', res.getHeaders());
+  res.json({ 
+    origin: req.headers.origin,
+    headers: res.getHeaders(),
+    message: 'CORS debug endpoint'
+  });
 });
 
-// CSRF token endpoint
-app.get('/api/csrf-token', csrfProtection, (req, res) => {
-  res.json({ csrfToken: req.csrfToken() });
+app.get("/api/csrf-token", (req, res) => {
+  console.log('CSRF token request from:', req.headers.origin);
+  
+  // Apply CSRF middleware just to generate token, not validate
+  const tempCsrf = csurf({
+    cookie: {
+      httpOnly: true,
+      sameSite: "none",
+      secure: true
+    }
+  });
+  
+  tempCsrf(req, res, () => {
+    const token = req.csrfToken();
+    console.log('Generated CSRF token:', token);
+    res.json({ csrfToken: token });
+  });
 });
 
-// Apply CSRF protection to mutating requests
 app.use((req, res, next) => {
-  if (['POST','PUT','DELETE','PATCH'].includes(req.method)) return csrfProtection(req, res, next);
+  // Normalize path to handle double slashes
+  const normalizedPath = req.path.replace(/\/+/g, '/');
+  
+  // Skip CSRF protection for public endpoints that don't require authentication
+  const skipCsrfPaths = [
+    '/api/csrf-token',
+    '/api/health', 
+    '/api/debug-cors',
+    '/api/login',        // Login should not require CSRF token
+    '/api/register'      // Registration should not require CSRF token
+  ];
+  
+  console.log(`Checking path: "${req.path}" normalized: "${normalizedPath}"`);
+  
+  if (skipCsrfPaths.includes(normalizedPath)) {
+    console.log(`Skipping CSRF for ${req.method} ${normalizedPath}`);
+    return next();
+  }
+  
+  if (["POST", "PUT", "DELETE", "PATCH"].includes(req.method)) {
+    console.log(`CSRF validation for ${req.method} ${normalizedPath} from ${req.headers.origin}`);
+    return csrfProtection(req, res, next);
+  }
   next();
 });
+// Delete a single product by ID
+app.delete('/api/products/:id', async (req, res) => {
+  try {
+    const id = req.params.id;
+    await Product.findByIdAndDelete(id);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to delete product' });
+  }
+});
 
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
-
-// Rate limiter (apply globally)
-const apiLimiter = rateLimit({ windowMs: 60 * 1000, max: Number(process.env.RATE_LIMIT_MAX) || 120 });
-app.use(apiLimiter);
-
-// HTTPS redirect middleware (trust proxy must be set if behind a proxy)
-if (process.env.ENFORCE_HTTPS === 'true') {
-  app.set('trust proxy', 1);
-  app.use((req, res, next) => {
-    if (req.secure || req.headers['x-forwarded-proto'] === 'https') return next();
-    return res.redirect(301, `https://${req.headers.host}${req.originalUrl}`);
-  });
-}
-
-// CSRF protection for state-changing routes (stores token in cookie)
-// csurf requires cookieParser (or session) and body parsing to be in place first.
-// (removed duplicate declaration; see above for main config)
-// ...existing code...
+// Bulk delete products
+app.post('/api/products/bulk-delete', async (req, res) => {
+  try {
+    const { ids } = req.body;
+    if (!Array.isArray(ids)) return res.status(400).json({ error: 'Invalid ids' });
+    await Product.deleteMany({ _id: { $in: ids } });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Bulk delete failed' });
+  }
+});
 // (removed duplicate declaration; see above for main config)
 
 // Expose a single explicit endpoint so the frontend can fetch a fresh CSRF token.
@@ -358,7 +412,36 @@ app.post('/api/login', async (req, res, next) => {
       try { refreshCookieOpts.maxAge = Number(parseRefreshExpiryToMs(refreshExpiry)); } catch (e) {}
       res.cookie('refreshToken', refreshToken, refreshCookieOpts);
 
-      return res.json({ success: true, user: { id: user._id.toString(), name: user.name, email: user.email }, token, refreshToken });
+      // Generate a fresh CSRF token for the authenticated user
+      const tempCsrf = csurf({
+        cookie: {
+          httpOnly: true,
+          sameSite: "none",
+          secure: true
+        }
+      });
+      
+      let csrfToken = null;
+      try {
+        tempCsrf(req, res, () => {
+          csrfToken = req.csrfToken();
+        });
+      } catch (e) {
+        console.log('CSRF token generation failed:', e.message);
+      }
+
+      const response = { 
+        success: true, 
+        user: { id: user._id.toString(), name: user.name, email: user.email }, 
+        token, 
+        refreshToken 
+      };
+      
+      if (csrfToken) {
+        response.csrfToken = csrfToken;
+      }
+
+      return res.json(response);
     } catch (e) {
       return res.json({ success: true, user: { id: user._id.toString(), name: user.name, email: user.email } });
     }
@@ -885,7 +968,8 @@ async function startServerWithFallback(app, { basePort, maxAttempts = 15 } = {})
     try {
       await new Promise((resolve, reject) => {
         const server = app.listen(port, () => {
-          console.log(`Server running on port ${port}`);
+          console.log(`Server running locally on port ${port}`);
+          console.log('You can use ngrok to tunnel this port for public access.');
           // Write chosen port to a small helper file (best-effort)
           try { require('fs').writeFileSync(require('path').join(__dirname, '.server-port'), String(port)); } catch (e) {}
           resolve(server);
@@ -932,10 +1016,19 @@ app.use((err, req, res, next) => {
 });
 
 const BASE_PORT = Number(process.env.PORT) || 3001;
-startServerWithFallback(app, { basePort: BASE_PORT, maxAttempts: 20 }).catch(e => {
-  console.error('Fatal: server failed to start', e?.message || e);
+
+// Add process error handlers for debugging
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
   process.exit(1);
 });
+
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('Unhandled Rejection at:', promise, 'reason:', reason);
+  process.exit(1);
+});
+
+startServerWithFallback(app, { basePort: BASE_PORT });
 
 // Startup advisory: check workbook file permissions and existence
 try {
